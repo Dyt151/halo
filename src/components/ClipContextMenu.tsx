@@ -21,7 +21,14 @@ interface Props {
   moduleActions: ModuleAction[];
   onClose: () => void;
   onPaste: (clip: ClipItemType) => void;
+  onPastePlain?: (clip: ClipItemType) => void;
   onCopy: (clip: ClipItemType) => void;
+  onCopyOcr?: (clip: ClipItemType) => void;
+  onPinToScreen?: (clip: ClipItemType) => void;
+  onTranslate?: (clip: ClipItemType) => void;
+  onAskAi?: (clip: ClipItemType) => void;
+  onAirDrop?: (clip: ClipItemType) => void;
+  onShareToAlbum?: (clip: ClipItemType) => void;
   onDelete: (clip: ClipItemType) => void;
   onTogglePin: (clip: ClipItemType, v: boolean) => void;
   onToggleFavorite: (clip: ClipItemType, v: boolean) => void;
@@ -79,7 +86,14 @@ export default function ClipContextMenu({
   moduleActions,
   onClose,
   onPaste,
+  onPastePlain,
   onCopy,
+  onCopyOcr,
+  onPinToScreen,
+  onTranslate,
+  onAskAi,
+  onAirDrop,
+  onShareToAlbum,
   onDelete,
   onTogglePin,
   onToggleFavorite,
@@ -88,20 +102,41 @@ export default function ClipContextMenu({
   onModuleAction,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const tagRowRef = useRef<HTMLDivElement>(null);
+  const subRef = useRef<HTMLDivElement>(null);
+  const subCloseTimer = useRef<number | null>(null);
   const [pos, setPos] = useState({ left: 0, top: 0 });
   const [size, setSize] = useState({ w: 200, h: 200 });
   const [submenu, setSubmenu] = useState<"tags" | null>(null);
+  const [subPos, setSubPos] = useState<{ left: number; top: number } | null>(null);
   // Esc 需要读到最新值，但又不能把它放进 effect 依赖（会在每次展开时重绑监听）。
   const submenuRef = useRef<"tags" | null>(null);
   useEffect(() => {
     submenuRef.current = submenu;
   }, [submenu]);
 
+  const cancelSubClose = () => {
+    if (subCloseTimer.current !== null) {
+      window.clearTimeout(subCloseTimer.current);
+      subCloseTimer.current = null;
+    }
+  };
+
+  const scheduleSubClose = () => {
+    cancelSubClose();
+    subCloseTimer.current = window.setTimeout(() => {
+      subCloseTimer.current = null;
+      setSubmenu(null);
+    }, 120);
+  };
+
+  useEffect(() => () => cancelSubClose(), []);
+
   useLayoutEffect(() => {
     if (!state) return;
     const el = ref.current;
     const w = el?.offsetWidth ?? 200;
-    const h = el?.offsetHeight ?? 200;
+    const h = Math.min(el?.offsetHeight ?? 200, window.innerHeight - EDGE_MARGIN * 2);
     const maxLeft = window.innerWidth - w - EDGE_MARGIN;
     const maxTop = window.innerHeight - h - EDGE_MARGIN;
     setSize({ w, h });
@@ -110,7 +145,29 @@ export default function ClipContextMenu({
       top: Math.max(EDGE_MARGIN, Math.min(state.y, maxTop)),
     });
     setSubmenu(null);
+    setSubPos(null);
   }, [state]);
+
+  // 标签子菜单脱离滚动容器用 fixed 定位：既让主菜单在 255px 矮横排面板里可顺滑滚动不裁切「删除/收藏」，
+  // 又让子菜单按 Apple HIG 完整飞出父容器且上下不溢出窗口边界。
+  useLayoutEffect(() => {
+    if (submenu !== "tags" || !tagRowRef.current) {
+      setSubPos(null);
+      return;
+    }
+    const rowRect = tagRowRef.current.getBoundingClientRect();
+    const subW = subRef.current?.offsetWidth ?? 180;
+    const subH = Math.min(subRef.current?.offsetHeight ?? 140, window.innerHeight - EDGE_MARGIN * 2);
+    const openLeft = pos.left + size.w + subW + 4 > window.innerWidth - EDGE_MARGIN;
+    const left = openLeft
+      ? Math.max(EDGE_MARGIN, pos.left - subW - 2)
+      : Math.min(window.innerWidth - subW - EDGE_MARGIN, pos.left + size.w + 2);
+    const top = Math.max(
+      EDGE_MARGIN,
+      Math.min(rowRect.top - 5, window.innerHeight - subH - EDGE_MARGIN),
+    );
+    setSubPos({ left, top });
+  }, [submenu, pos.left, pos.top, size.w, availableTags.length]);
 
   useEffect(() => {
     if (!state) return;
@@ -159,22 +216,45 @@ export default function ClipContextMenu({
     </button>
   );
 
-  // 子菜单朝右放不下时改为朝左（贴屏幕右缘的右键菜单）。
-  const submenuOnLeft = pos.left + size.w + size.w > window.innerWidth - EDGE_MARGIN;
-
   return (
     <div className="fixed inset-0 z-50" onClick={onClose} onContextMenu={(e) => e.preventDefault()}>
       <div
         ref={ref}
-        className="menu absolute animate-pop-in"
-        // 不能在这里加 max-height + overflow：标签子菜单要飞出父级边界（Apple HIG），
-        // 一旦父级变成滚动容器就会被裁掉。超高时靠 useLayoutEffect 的边界钳制兜底。
+        className="menu scroll-apple absolute max-h-[calc(100vh-16px)] overflow-y-auto animate-pop-in"
         style={{ left: pos.left, top: pos.top }}
         onClick={(e) => e.stopPropagation()}
+        onScroll={() => {
+          if (submenu === "tags") setSubmenu(null);
+        }}
         role="menu"
       >
         {item("回贴", () => onPaste(state.clip), { shortcut: "⏎" })}
+        {state.clip.content.kind === "text" &&
+          onPastePlain &&
+          item("粘贴为纯文本", () => onPastePlain(state.clip), { shortcut: "⇧⏎" })}
         {item("复制", () => onCopy(state.clip), { shortcut: "⌘C" })}
+        {(state.clip.content.kind === "image" || state.clip.content.kind === "text") &&
+          onPinToScreen &&
+          item("贴到屏幕", () => onPinToScreen(state.clip))}
+        {state.clip.content.kind === "image" &&
+          onCopyOcr &&
+          item("复制图中文字", () => onCopyOcr(state.clip))}
+        {(state.clip.content.kind === "image" ||
+          state.clip.content.kind === "text" ||
+          state.clip.content.kind === "html") &&
+          onTranslate &&
+          item("苹果翻译", () => onTranslate(state.clip))}
+        {(state.clip.content.kind === "image" ||
+          state.clip.content.kind === "text" ||
+          state.clip.content.kind === "html") &&
+          onAskAi &&
+          item("问 Gemini / AI", () => onAskAi(state.clip))}
+        {(state.clip.content.kind === "image" || state.clip.content.kind === "files") &&
+          onAirDrop &&
+          item("隔空投送", () => onAirDrop(state.clip))}
+        {state.clip.content.kind === "image" &&
+          onShareToAlbum &&
+          item("发送到共享相簿", () => onShareToAlbum(state.clip))}
         {item("加入堆栈", () => onPushToStack(state.clip))}
 
         <div className="menu-sep" />
@@ -190,16 +270,23 @@ export default function ClipContextMenu({
         )}
 
         <div className="menu-sep" />
-        {/* 标签子菜单：hover 展开，点击也可切换（键盘/触控板都可达）。 */}
+        {/* 标签子菜单触发行：hover 展开，点击也可切换；子菜单以 fixed 渲染在滚动容器外避免被裁切。 */}
         <div
+          ref={tagRowRef}
           className="relative"
-          onMouseEnter={() => setSubmenu("tags")}
-          onMouseLeave={() => setSubmenu(null)}
+          onMouseEnter={() => {
+            cancelSubClose();
+            setSubmenu("tags");
+          }}
+          onMouseLeave={scheduleSubClose}
         >
           <button
             type="button"
             className={cx("menu-item", submenu === "tags" && "menu-item-active")}
-            onClick={() => setSubmenu((cur) => (cur === "tags" ? null : "tags"))}
+            onClick={() => {
+              cancelSubClose();
+              setSubmenu((cur) => (cur === "tags" ? null : "tags"));
+            }}
             aria-haspopup="menu"
             aria-expanded={submenu === "tags"}
             role="menuitem"
@@ -210,61 +297,6 @@ export default function ClipContextMenu({
             )}
             <Chevron />
           </button>
-
-          {submenu === "tags" && (
-            <div
-              className={cx(
-                "menu absolute top-[-5px] animate-pop-in",
-                submenuOnLeft ? "right-full mr-[2px]" : "left-full ml-[2px]",
-              )}
-              role="menu"
-            >
-              <div className="scroll-apple max-h-[300px] overflow-y-auto">
-                {availableTags.length === 0 && (
-                  <div className="px-[10px] py-[6px] text-[12px]/[16px] text-white/40">
-                    还没有标签
-                  </div>
-                )}
-                {availableTags.map((tag) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    role="menuitem"
-                    onClick={run(() => onSetTag(state.clip, state.clip.tag === tag ? null : tag))}
-                    className="menu-item"
-                  >
-                    <span className="flex-1 truncate text-left">{tag}</span>
-                    {state.clip.tag === tag && <Check />}
-                  </button>
-                ))}
-              </div>
-              <div className="menu-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                className="menu-item"
-                onClick={() => {
-                  void promptDialog("新标签名称").then((name) => {
-                    const trimmed = name?.trim();
-                    if (trimmed) onSetTag(state.clip, trimmed);
-                  });
-                  onClose();
-                }}
-              >
-                <span className="flex-1 truncate text-left">新建标签…</span>
-              </button>
-              {state.clip.tag && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="menu-item"
-                  onClick={run(() => onSetTag(state.clip, null))}
-                >
-                  <span className="flex-1 truncate text-left">从标签移除</span>
-                </button>
-              )}
-            </div>
-          )}
         </div>
 
         {moduleActions.length > 0 && <div className="menu-sep" />}
@@ -281,6 +313,67 @@ export default function ClipContextMenu({
         <div className="menu-sep" />
         {item("删除", () => onDelete(state.clip), { danger: true, shortcut: "⌘⌫" })}
       </div>
+
+      {submenu === "tags" && (
+        <div
+          ref={subRef}
+          className="menu fixed z-50 animate-pop-in"
+          style={{
+            left: subPos?.left ?? pos.left + size.w + 2,
+            top: subPos?.top ?? pos.top,
+            visibility: subPos ? "visible" : "hidden",
+          }}
+          onClick={(e) => e.stopPropagation()}
+          onMouseEnter={cancelSubClose}
+          onMouseLeave={scheduleSubClose}
+          role="menu"
+        >
+          <div className="scroll-apple max-h-[calc(100vh-80px)] overflow-y-auto">
+            {availableTags.length === 0 && (
+              <div className="px-[10px] py-[6px] text-[12px]/[16px] text-white/40">
+                还没有标签
+              </div>
+            )}
+            {availableTags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                role="menuitem"
+                onClick={run(() => onSetTag(state.clip, state.clip.tag === tag ? null : tag))}
+                className="menu-item"
+              >
+                <span className="flex-1 truncate text-left">{tag}</span>
+                {state.clip.tag === tag && <Check />}
+              </button>
+            ))}
+          </div>
+          <div className="menu-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={() => {
+              void promptDialog("新标签名称").then((name) => {
+                const trimmed = name?.trim();
+                if (trimmed) onSetTag(state.clip, trimmed);
+              });
+              onClose();
+            }}
+          >
+            <span className="flex-1 truncate text-left">新建标签…</span>
+          </button>
+          {state.clip.tag && (
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              onClick={run(() => onSetTag(state.clip, null))}
+            >
+              <span className="flex-1 truncate text-left">从标签移除</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

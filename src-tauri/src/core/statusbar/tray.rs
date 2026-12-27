@@ -55,10 +55,8 @@ pub fn preview(options: &glyph::GlyphOptions) -> Preview {
 const POLL: Duration = Duration::from_millis(2000);
 /// 不充电时的响应粒度（也是线程一次最多睡多久）。
 const IDLE_TICK: Duration = Duration::from_millis(200);
-/// 充电扫光的帧间隔：正版 `ChargingEffectClock.tickInterval` 就是 50ms。
-const ANIM_TICK: Duration = Duration::from_millis(50);
-/// 插上电源先播 Quick 扫光，再转常速。
-const BURST_START_DELAY: Duration = Duration::from_millis(600);
+/// 充电插电瞬间的扫光帧间隔（10fps；仅播插电与跳档 1.2s 脉冲，常驻充电不空转烧 CPU）。
+const ANIM_TICK: Duration = Duration::from_millis(100);
 
 /// 有状态变化待重画（切了 Wi-Fi/蓝牙、调了音量、改了图标配置）。
 static DIRTY: AtomicBool = AtomicBool::new(true);
@@ -138,29 +136,24 @@ struct Frame {
 /// （把当圈或下一圈的心跳放大到 1.35）。
 struct AnimState {
     burst_started: Option<Instant>,
-    steady_started: Instant,
     last_percent: u8,
-    boosted_cycle: Option<u64>,
 }
 
 impl AnimState {
     fn phase(&self, now: Instant) -> Option<glyph::ChargingPhase> {
-        if let Some(burst) = self.burst_started {
-            let elapsed = now.saturating_duration_since(burst).as_secs_f64();
-            if elapsed < glyph::BURST_CYCLE {
-                return glyph::charging_phase(elapsed, glyph::ChargingKind::Burst, 1.0);
-            }
-        }
-        let elapsed = now
-            .saturating_duration_since(self.steady_started)
-            .as_secs_f64();
-        let cycle = (elapsed / glyph::STEADY_CYCLE).floor() as u64;
-        let multiplier = if Some(cycle) == self.boosted_cycle {
-            1.35
+        // 仅在刚插电或电量跳档的短暂脉冲期内重绘，避免 macOS 27 NSSceneStatusItem 常驻 20fps 烧 CPU。
+        let burst = self.burst_started?;
+        let elapsed = now.saturating_duration_since(burst).as_secs_f64();
+        if elapsed < glyph::BURST_CYCLE {
+            glyph::charging_phase(elapsed, glyph::ChargingKind::Burst, 1.0)
         } else {
-            1.0
-        };
-        glyph::charging_phase(elapsed, glyph::ChargingKind::Steady, multiplier)
+            None
+        }
+    }
+
+    fn is_animating(&self, now: Instant) -> bool {
+        self.burst_started
+            .is_some_and(|start| now.saturating_duration_since(start).as_secs_f64() < glyph::BURST_CYCLE)
     }
 }
 
@@ -229,7 +222,6 @@ fn run(app: AppHandle, config: ConfigService) {
     let mut last: Option<Frame> = None;
     let mut live: Option<Live> = None;
     let mut anim: Option<AnimState> = None;
-    let mut last_tooltip: Option<String> = None;
     let mut last_poll = Instant::now() - POLL;
     loop {
         let now = Instant::now();
@@ -241,13 +233,25 @@ fn run(app: AppHandle, config: ConfigService) {
             match read_live(&config) {
                 Some(read) => {
                     anim = next_anim(anim, &read.spec, now);
-                    let frame = read.frame(anim.as_ref().and_then(|a| a.phase(now)), flash);
-                    // 充电时每次轮询都会重画动画帧，tooltip 却通常没变；
-                    // 按文字是否变化决定要不要重设，否则日志和提示每 2s 刷一次。
-                    let announce = last_tooltip.as_deref() != Some(read.tooltip.as_str());
-                    push(&app, &mut last, frame, announce);
-                    if announce {
-                        last_tooltip = Some(read.tooltip.clone());
+                    let animating = anim.as_ref().is_some_and(|a| a.is_animating(now));
+                    let visual_same = !animating
+                        && flash.is_none()
+                        && live.as_ref().is_some_and(|prev| {
+                            prev.spec == read.spec
+                                && prev.palette == read.palette
+                                && prev.template == read.template
+                        });
+                    if visual_same {
+                        // 图标像素完全未变：跳过 CoreGraphics 重绘与磁盘日志，仅静默更新 tooltip。
+                        if let Some(prev_frame) = last.as_mut() {
+                            if prev_frame.tooltip != read.tooltip {
+                                prev_frame.tooltip = read.tooltip.clone();
+                                push_tooltip_only(&app, read.tooltip.clone());
+                            }
+                        }
+                    } else {
+                        let frame = read.frame(anim.as_ref().and_then(|a| a.phase(now)), flash);
+                        push(&app, &mut last, frame, !animating && flash.is_none());
                     }
                     live = Some(read);
                 }
@@ -255,19 +259,20 @@ fn run(app: AppHandle, config: ConfigService) {
                     // 图标被用户关掉了：不画，也不记 live，重新打开时立刻补一张。
                     live = None;
                     anim = None;
-                    last_tooltip = None;
                 }
             }
         } else if let Some(read) = live.as_ref() {
-            // 字牌与充电动画都按帧重画；静态时保持 200ms 的空转。
-            if anim.is_some() || flash.is_some() {
+            // 字牌与插电脉冲按帧重画；静态与常驻充电时保持 200ms 低功耗空转。
+            let animating = anim.as_ref().is_some_and(|a| a.is_animating(now));
+            if animating || flash.is_some() {
                 let frame = read.frame(anim.as_ref().and_then(|a| a.phase(now)), flash);
                 push(&app, &mut last, frame, false);
             }
         }
+        let animating = anim.as_ref().is_some_and(|a| a.is_animating(now));
         let tick = if flash.is_some() {
             IME_TICK
-        } else if anim.is_some() {
+        } else if animating {
             ANIM_TICK
         } else {
             IDLE_TICK
@@ -304,9 +309,7 @@ fn next_anim(
     match previous {
         None => Some(AnimState {
             burst_started: Some(now),
-            steady_started: now + BURST_START_DELAY,
             last_percent: percent,
-            boosted_cycle: None,
         }),
         Some(mut state) => {
             let burst_done = state
@@ -317,19 +320,8 @@ fn next_anim(
             }
             if percent > state.last_percent {
                 state.last_percent = percent;
-                if !burst_done {
-                    // 还在快扫里：等常速开始时自然会有一次完整扫光，不必额外放大。
-                } else {
-                    let elapsed = now
-                        .saturating_duration_since(state.steady_started)
-                        .as_secs_f64()
-                        + 1e-5;
-                    let cycle = (elapsed / glyph::STEADY_CYCLE).floor() as u64;
-                    let into_cycle = elapsed % glyph::STEADY_CYCLE;
-                    let heartbeat_starts = glyph::STEADY_CYCLE - 0.25;
-                    state.boosted_cycle =
-                        Some(cycle + u64::from(into_cycle >= heartbeat_starts));
-                }
+                // 电量每升 1% 播一次 1.2s 轻快脉冲即可，避免常驻烧 CPU。
+                state.burst_started = Some(now);
             }
             Some(state)
         }
@@ -337,7 +329,20 @@ fn next_anim(
 }
 
 fn push(app: &AppHandle, last: &mut Option<Frame>, frame: Frame, announce: bool) {
-    if last.as_ref() == Some(&frame) {
+    let icon_changed = last
+        .as_ref()
+        .map(|prev| prev.rgba != frame.rgba || prev.template != frame.template)
+        .unwrap_or(true);
+    let tooltip_changed = last
+        .as_ref()
+        .map(|prev| prev.tooltip != frame.tooltip)
+        .unwrap_or(true);
+    if !icon_changed && !tooltip_changed {
+        return;
+    }
+    if !icon_changed {
+        push_tooltip_only(app, frame.tooltip.clone());
+        *last = Some(frame);
         return;
     }
     // 托盘对象只能在主线程碰：`TrayIcon` 内部是 `Rc`，tauri 只靠
@@ -352,6 +357,15 @@ fn push(app: &AppHandle, last: &mut Option<Frame>, frame: Frame, announce: bool)
         return;
     }
     *last = Some(frame);
+}
+
+fn push_tooltip_only(app: &AppHandle, tooltip: String) {
+    let mover = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = mover.tray_by_id(TRAY_ICON_ID) {
+            let _ = tray.set_tooltip(Some(tooltip.as_str()));
+        }
+    });
 }
 
 /// 每轮轮询让主线程重读菜单栏真实外观与系统强调色。
@@ -486,9 +500,7 @@ fn apply(app: &AppHandle, frame: &Frame, announce: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::statusbar::{
-        AudioDeviceState, BatteryState, GlyphState, NetworkState, ProxyBar,
-    };
+    use crate::core::statusbar::{AudioDeviceState, BatteryState, GlyphState, NetworkState};
 
     fn state() -> GlyphState {
         GlyphState {
@@ -526,7 +538,6 @@ mod tests {
                 mute_available: true,
                 devices: Vec::new(),
             },
-            proxy: ProxyBar::Unknown,
         }
     }
 

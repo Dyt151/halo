@@ -111,105 +111,8 @@ export interface HotkeyConfig {
   stack_paste: string;
   /** 语音指令条：弹出的同时把光标放进输入框，听写落在里面。 */
   voice_cmd: string;
-}
-
-/** Profile 类型：决定选盘优先级（与 Rust `RingProfileKind` 对齐）。 */
-export type RingProfileKind = "normal" | "mixed_fallback";
-
-/**
- * 文件类型 Profile：一种文件类型该用哪几条预设。
- *
- * 三层模型：预设（怎么转）→ Profile（什么文件用哪些预设）→ 扇区（本批能不能用）。
- * 迁移后与 Rust `RingProfile` 字段一一对应。
- */
-export interface RingProfile {
-  /** 稳定 id（默认 `images` / `text` / `mixed`，自建为 `profile-*`）。 */
-  id: string;
-  /** 展示名（设置页可改）。 */
-  name: string;
-  /** 归属本 Profile 的扩展名（小写、不带点）；空 + 兜底 = catch-all。 */
-  extensions: string[];
-  kind: RingProfileKind;
-  /** 预设顺序：索引 0 在 12 点，顺时针，最多 16 条（不含工具动作）。 */
-  preset_ids: string[];
-  /**
-   * 【已废弃】旧版背面预设顺序：背面已取消，Rust 迁移会并入 `preset_ids`
-   * 并清空。保留字段只为旧配置能反序列化，前端不再读写。
-   */
-  back_ids?: string[];
-}
-
-/** 环形转换配置（`设置 → 环形转换`，与 Rust `RingConfig` 对齐）。 */
-export interface RingConfig {
-  /** 文件类型 Profile（顺序即匹配优先级）。 */
-  profiles: RingProfile[];
-  /** Finder 里 Option + 拖动文件唤起环形盘（仅 macOS，只在前台是 Finder 时生效）。 */
-  option_tap: boolean;
-  /** 每张盘末尾是否追加打包 / 解压 / PDF 分页等工具动作。 */
-  utility_actions: boolean;
-  /** 按类别记住的最后动作（[类别, 预设 id]），只用于初始高亮。 */
-  last_action: [string, string][];
-}
-
-/** 单个环形扇区（Rust `RingAction`）。 */
-export interface RingAction {
-  /** 动作 id = 预设 id。 */
-  id: string;
-  /** 展示名（预设名，JPG 带质量）。 */
-  label: string;
-  /** 目标格式；null = 与源格式相同（同格式重编码预设）。 */
-  target: ConvertFormat | null;
-  /** 将实际转换的文件数。 */
-  convert: number;
-  /** 不会转换的文件数（已是目标格式 / 无路由）。 */
-  skip: number;
-  /** 本批文件下能否执行；false 仍占原位置，只降低不透明度并显示原因。 */
-  enabled: boolean;
-  /** 禁用原因（enabled 为 true 时是 null）。 */
-  disabled_reason: string | null;
-}
-
-/** 本次会话选中的文件类型 Profile（Rust `ProfileInfo`）。 */
-export interface RingProfileInfo {
-  id: string;
-  name: string;
-  /** 归属本 Profile 的扩展名（空 = catch-all）。 */
-  extensions: string[];
-  /** 是否是混合兜底（中心标注「其他文件」用）。 */
-  fallback: boolean;
-}
-
-/** 环形会话快照（Rust `RingSnapshot`，ring 窗口据此渲染）。 */
-export interface RingSnapshot {
-  generation: number;
-  /** idle/capturing/probing/ready/empty/converting。 */
-  state: string;
-  /** 类别标签：图片 / 文本 / 混合文件。 */
-  category: string | null;
-  count: number;
-  hint: string | null;
-  /** 本批文件选中的 Profile；没有 Profile 时为 null。 */
-  profile: RingProfileInfo | null;
-  /** 当前显示的扇区（位置固定，禁用项也在这里）。 */
-  actions: RingAction[];
-  /** 按类别记住的最后动作：仅用于预高亮，不自动执行。 */
-  suggested: string | null;
-}
-
-/** 环形手势现场状态（Rust `GestureStatus`，设置页据此解释「为什么没反应」）。 */
-export interface GestureStatus {
-  /** 设置里是否开启此手势。 */
-  enabled: boolean;
-  /** 系统「辅助功能」是否已授权。 */
-  accessibility: boolean;
-  /** 事件监听是否真的建好（授权了但没起来时与 accessibility 不一致）。 */
-  tapAlive: boolean;
-  /** 当前前台是否满足条件（Finder 或 Halo 自己）。 */
-  frontmostOk: boolean;
-  /** 环形会话状态（idle/capturing/ready/converting）。 */
-  state: string;
-  /** 最近一次「没反应」的原因；接管成功后为 null。 */
-  lastNote: string | null;
+  /** 微信样式原生截图快捷键（空字符串表示关闭）。 */
+  screenshot: string;
 }
 
 /** 「修复授权」的结果（Rust `AxRepair`）。 */
@@ -220,27 +123,6 @@ export interface AxRepair {
   trusted: boolean;
   /** 给用户看的一句话。 */
   detail: string;
-}
-
-/** 转换进度（Rust `RingProgressEvent`，逐文件）。 */
-export interface RingProgress {
-  generation: number;
-  done: number;
-  total: number;
-}
-
-/** 转换结果（Rust `RingResultEvent`，原地成功/失败反馈）。 */
-export interface RingResult {
-  generation: number;
-  converted: number;
-  skipped: number;
-  failed: number;
-  /** 被取消、未完成的文件数。 */
-  cancelled: number;
-  errors: string[];
-  /** 转成功但不保真的地方（动画、ICC、EXIF 等），不能静默丢掉。 */
-  warnings: string[];
-  output: string | null;
 }
 
 export interface Config {
@@ -268,12 +150,20 @@ export interface Config {
   text_preview: string;
   history_ttl_days: number;
   app_blacklist: string[];
-  /** 环形转换配置（设置 → 环形转换）。 */
-  ring: RingConfig;
-  /** 转换预设库（环形动作引用的配方都在这里）。 */
-  conversion: ConversionConfig;
   /** 状态栏图标与下拉面板。 */
   statusbar: StatusBarConfig;
+  /** 刘海分屏岛开关（拖动窗口到物理刘海弹出分屏布局）。 */
+  snap_island_enabled: boolean;
+  /** 刘海分屏窗口间距（逻辑像素，0–24）。 */
+  snap_gap: number;
+  /** 刘海文件暂存架与隔空投送开关。 */
+  notch_shelf_enabled: boolean;
+  /** iCloud 跨设备双向联动开关（Mac ↔ iPhone + 多 Mac）。 */
+  icloud_sync_enabled?: boolean;
+  /** 划词 AI 浮条开关。 */
+  selection_bar_enabled: boolean;
+  /** 划词与截图 AI 投递目标（siri / gemini）。 */
+  selection_ai_target: string;
   /** 上次停留的设置分区（主窗口默认打开此分区）。 */
   last_settings_section: string;
 }
@@ -342,83 +232,6 @@ export interface FinderIntegrationStatus {
   appex_present: boolean;
 }
 
-/** 转换支持的格式（与 Rust `ConvertFormat` 对齐）。 */
-export type ConvertFormat =
-  | "png"
-  | "jpg"
-  | "webp"
-  | "gif"
-  | "bmp"
-  | "tiff"
-  | "heic"
-  | "html"
-  | "txt"
-  | "pdf"
-  | "docx";
-
-/** 目标规格：显式格式，或 `"*"` = 与源格式相同（Rust `TargetSpec`）。 */
-export type TargetSpec = ConvertFormat | "*";
-
-/** 目标文件已存在时的策略（Rust `ConflictPolicy`）。 */
-export type ConflictPolicy = "rename" | "overwrite" | "skip";
-
-/** 图像选项（Rust `ImageOptions`）。 */
-export interface ImageOptions {
-  /** JPEG 输出质量 1-100（仅目标为 JPG 的路由生效）。 */
-  jpeg_quality: number;
-  /** 透明图转 JPG 时的合成背景色 `#RRGGBB`。 */
-  alpha_background: string;
-}
-
-/** 输出规则（Rust `OutputRule`，Filee 行为）。 */
-export interface OutputRule {
-  /** 输出目录；空串 = 与源文件同目录。 */
-  dir: string;
-  conflict: ConflictPolicy;
-  /** 文件名模板，支持 `{name}` `{ext}` `{preset}` `{date}` `{time}` `{index}`。 */
-  name_template: string;
-  /** 只在结果更小时落盘。 */
-  only_if_smaller: boolean;
-}
-
-/** 压缩包格式（Rust `ArchiveFormat`）。 */
-export type ArchiveFormat = "zip" | "tar_gz" | "tar";
-
-/**
- * 预设类型（Rust `PresetKind`）：`convert` 走路由图；其余是工具动作，
- * 产物是一个压缩包 / 一批分页图。
- */
-export type PresetKind =
-  | "convert"
-  | { pack: { archive: ArchiveFormat } }
-  | "extract"
-  | { pdf_pages: { to: ConvertFormat } }
-  | "pdf_to_cbz";
-
-/**
- * 转换预设：一份完整配方（Rust `ConversionPreset`）。
- *
- * 环形动作保存的是 `id`，因此两个 JPG 动作可以有不同质量。
- */
-export interface ConversionPreset {
-  id: string;
-  name: string;
-  /** 预设类型（缺省 = 格式转换，旧配置反序列化时 Rust 会补默认值）。 */
-  kind?: PresetKind;
-  target: TargetSpec;
-  image: ImageOptions;
-  output: OutputRule;
-  /** 源格式 == 目标格式时仍重编码（JPG 降质量这类任务）。 */
-  reencode_same_format: boolean;
-  /** 内置预设（可以改，但不能删）。 */
-  builtin: boolean;
-}
-
-/** 转换预设库（Rust `ConversionConfig`）。 */
-export interface ConversionConfig {
-  presets: ConversionPreset[];
-}
-
 /** 状态栏面板模块 id（与 Rust `STATUSBAR_SECTIONS` 对齐）。 */
 export type StatusBarSection =
   | "battery"
@@ -426,7 +239,6 @@ export type StatusBarSection =
   | "audio_input"
   | "input_source"
   | "network"
-  | "vpn"
   | "bluetooth";
 
 /** 菜单栏图标中心图形（与 Rust `GLYPH_CENTERS` 对齐）。 */
@@ -633,106 +445,6 @@ export interface StatusBarWifiScan {
   hotspot: boolean;
 }
 
-/** 代理模式三档（Rust `ProxyPage::mode`，Clash `PATCH /configs` 的三个取值）。 */
-export type ProxyMode = "rule" | "global" | "direct";
-
-/** 代理策略组的一个成员（Rust `ProxyNode`）。信息行（「剩余流量…」）也是成员。 */
-export interface StatusBarProxyNode {
-  name: string;
-  /** `ss` / `vmess` / `select` / `url-test`…；读不到为空串。 */
-  kind: string;
-  /** 最近一次延迟（毫秒）；超时或未测为 null。 */
-  delay: number | null;
-}
-
-/** 代理策略组（Rust `ProxyGroup`，Clash `/proxies` 的一项）。 */
-export interface StatusBarProxyGroup {
-  name: string;
-  /** `select` / `url-test` / `fallback` / `load-balance`… */
-  kind: string;
-  current: string | null;
-  /** Clash 的 `hidden`：正版也不在菜单里显示这类组。 */
-  hidden: boolean;
-  delay: number | null;
-  nodes: StatusBarProxyNode[];
-}
-
-/** 代理（VPN）二级页一次完整读数（Rust `ProxyPage`）。 */
-export interface StatusBarProxyPage {
-  available: boolean;
-  /** `clash` = 有控制口（全能控）；`probe` = 只探到端口；`none` = 没核心（配合 `available` 表示失效的接管）。 */
-  source: "clash" | "probe" | "none";
-  core_running: boolean;
-  mixed_port: number;
-  /** 实际控制口地址（如 `127.0.0.1:9097`）；没有则空串。 */
-  controller: string;
-  /** 系统代理三样里任一开着且指向本机 = 已在接管。 */
-  takeover: boolean;
-  takeover_web: boolean;
-  takeover_https: boolean;
-  takeover_socks: boolean;
-  /** 系统代理实际指向的本机端口；没接管时 0。核心换过端口后它和 `mixed_port` 可以不同。 */
-  proxy_port: number;
-  /** `proxy_port` 上有没有人监听。接管开着而这里是 false，网页就打不开。 */
-  takeover_alive: boolean;
-  /** `networksetup` 的网络服务名（如 `Wi-Fi`）；空串 = 认不出当前服务。 */
-  service: string;
-  mode: ProxyMode | null;
-  groups: StatusBarProxyGroup[];
-  /** 虚拟网卡（TUN）状态：第一版只读，不给开关。 */
-  tun_enabled: boolean | null;
-  up_bps: number | null;
-  down_bps: number | null;
-  /** `proxy` = 走代理的收发；`interface` = 本机网卡计数（口径更宽）。 */
-  speed_scope: "proxy" | "interface";
-  test_url: string;
-  /** 可直接展示的中文说明；正常时为空串，绝不含订阅密钥。 */
-  message: string;
-}
-
-/** 代理页可见时的网速轮询（Rust `ProxySpeed`）。 */
-export interface StatusBarProxySpeed {
-  up_bps: number | null;
-  down_bps: number | null;
-  speed_scope: "proxy" | "interface";
-}
-
-/** 代理写操作的结果（Rust `ProxyOutcome`）。失败原因要显示在页面上，不弹通用错误。 */
-export interface StatusBarProxyOutcome {
-  code: "ok" | "failed" | "unsupported";
-  message: string;
-}
-
-/** 自动换节点配置（Rust `AutoSwitchConfig`，存 ~/.halo/autoswitch.json）。 */
-export interface AutoSwitchConfig {
-  enabled: boolean;
-  router_group: string;
-  local_group: string;
-  min_speed_kbps: number;
-  probe_interval_secs: number;
-  daily_cap: number;
-  /** 只读：钥匙串里是否已存路由器 API 密钥。 */
-  has_router_secret: boolean;
-}
-
-/** 自动换节点卡片读数（Rust `AutoSwitchState`）。 */
-export interface AutoSwitchState {
-  config: AutoSwitchConfig;
-  backend: "router" | "local" | "none";
-  backend_label: string;
-  current_node: string;
-  last_speed_kbps: number | null;
-  last_probe_at: number | null;
-  last_switch_at: number | null;
-  last_switch_from: string;
-  last_switch_to: string;
-  switches_today: number;
-  consecutive_bad: number;
-  status: string;
-  /** 最近 20 条决策日志（新→旧）。 */
-  log: string[];
-}
-
 /** 蓝牙设备（Rust `BluetoothDevice`）：已连接与已配对的都会列出。 */
 export interface StatusBarBluetoothDevice {
   name: string;
@@ -819,41 +531,6 @@ export interface ImportResult {
   skipped: number;
   /** 失败明细。 */
   errors: string[];
-}
-
-/** 单文件转换状态（Rust `FileState`）。 */
-export type ConversionFileState =
-  | "pending"
-  | "running"
-  | "done"
-  | "skipped"
-  | "failed"
-  | "cancelled";
-
-/** 逐文件结果（Rust `ConversionFileResult`）。 */
-export interface ConversionFileResult {
-  source: string;
-  detected_format: string | null;
-  target_format: string | null;
-  state: ConversionFileState;
-  progress: number;
-  outputs: string[];
-  skip: { code: string; detail: string } | null;
-  error: { code: string; message: string } | null;
-  /** 转换成功但不保真的地方（动画只剩首帧、ICC 未保留……）。 */
-  warnings: string[];
-  /** 实际走过的格式链。 */
-  route: string[];
-}
-
-/** 一个转换任务（Rust `ConversionJob`）。 */
-export interface ConversionJob {
-  id: string;
-  preset: ConversionPreset;
-  sources: string[];
-  state: "queued" | "running" | "completed" | "completed_with_errors" | "failed" | "cancelled";
-  files: ConversionFileResult[];
-  created_at: number;
 }
 
 export const CAPABILITY_LABELS: Record<Capability, string> = {

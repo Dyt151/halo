@@ -13,25 +13,66 @@ pub fn get_config(state: State<'_, AppState>) -> Config {
 
 #[tauri::command]
 pub fn patch_config(state: State<'_, AppState>, patch: serde_json::Value) -> CommandResult<Config> {
+    apply_config_patch(&state, patch)
+}
+
+/// 统一配置更新入口：前端设置页与 macOS 系统设置（Halo.prefPane）共用，保证行为完全一致。
+pub fn apply_config_patch(state: &AppState, patch: serde_json::Value) -> CommandResult<Config> {
     let saved = state.config.patch(patch)?;
-    apply_hotkey(&state, &saved);
-    apply_monitor(&state, &saved);
-    // 环形盘的「Option + 拖动」开关需要即时生效（不用重启应用）。
-    crate::core::option_tap::set_enabled(saved.ring.option_tap);
+    apply_hotkey(state, &saved);
+    apply_monitor(state, &saved);
     // 状态栏图标开关同理：关掉后托盘图标立即消失，不需要重启。
     crate::window::apply_tray_visibility(&state.app, saved.statusbar.enabled);
+    crate::refresh_tray_screenshot_label(&saved.hotkeys.screenshot);
     // 图标的三区内容（中心图形 / 电量环 / 音量点）也可能刚被改掉。
     crate::core::statusbar::tray::request_refresh();
-    // 刚勾上 VPN 模块：接管状态的观察线程立即起来（重复调用只起一条），
-    // 否则这次会话里核心退出就没人把图标改成「失效」。关掉模块不用停线程——
-    // 它只在「已接管/已失效」时才动，其余时间只是睡着。
-    if saved.statusbar.sections.iter().any(|id| id == "vpn") {
-        crate::core::statusbar::start_proxy_watcher();
-    }
+    // 刘海分屏岛、刘海文件暂存架、划词 AI 浮条与 iCloud 跨设备联动即时生效。
+    crate::core::snap::apply_config(saved.snap_island_enabled, saved.snap_gap);
+    crate::core::snap::apply_notch_shelf(saved.notch_shelf_enabled);
+    crate::core::snap::apply_selection_bar(saved.selection_bar_enabled, &saved.selection_ai_target);
+    crate::core::icloud::set_enabled(saved.icloud_sync_enabled);
     // 主题变化立即同步窗口外观，否则原生毛玻璃要等重启才跟上。
     crate::window::sync_theme(&state.app, &saved.theme);
+    write_settings_bridge(state);
     let _ = state.app.emit(crate::events::CONFIG_CHANGED, &saved);
     Ok(saved)
+}
+
+/// 把当前配置与关键运行态镜像写到 `~/.halo/settings-bridge.json`，供 macOS「系统设置 → Halo」面板实时读取。
+pub fn write_settings_bridge(state: &AppState) {
+    let cfg = state.config.get();
+    let finder = crate::core::services::status();
+    let ax_granted = crate::core::paste::has_accessibility_permission();
+    let screen_granted = crate::core::snap::screen_capture_granted();
+    let login_item = crate::commands::login_item_status();
+    #[cfg(target_os = "macos")]
+    let keep_awake = crate::core::statusbar::keep_awake_state();
+    #[cfg(not(target_os = "macos"))]
+    let keep_awake = serde_json::json!({ "active": false, "remaining_secs": null, "preset_minutes": 0 });
+
+    let snapshot = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "accessibility_granted": ax_granted,
+        "screen_capture_granted": screen_granted,
+        "login_item_enabled": login_item.enabled,
+        "finder_enabled": finder.enabled,
+        "finder_installed": finder.installed,
+        "icloud_available": crate::core::icloud::is_available(),
+        "icloud_vault_items": crate::core::icloud::vault_item_count(),
+        "keep_awake": keep_awake,
+        "config": cfg,
+    });
+
+    let dir = crate::storage::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let target = dir.join("settings-bridge.json");
+    let tmp = dir.join("settings-bridge.json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
 }
 
 /// 按当前配置重新注册全部快捷键，并逐槽返回结果（评审 C6 / 清单 16）。
@@ -111,6 +152,63 @@ pub fn accessibility_status() -> bool {
 #[tauri::command]
 pub fn request_accessibility() -> bool {
     crate::core::paste::request_accessibility_permission()
+}
+
+/// 「修复辅助功能授权」的结果。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxRepair {
+    pub reset: bool,
+    pub trusted: bool,
+    pub detail: String,
+}
+
+/// 清除系统里本 App 失效的辅助功能 TCC 记录并重新登记（仅 macOS）。
+#[tauri::command]
+pub fn repair_accessibility(app: tauri::AppHandle) -> AxRepair {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle_id = app.config().identifier.clone();
+        let output = std::process::Command::new("/usr/bin/tccutil")
+            .args(["reset", "Accessibility", &bundle_id])
+            .output();
+        let (reset, mut detail) = match &output {
+            Ok(o) if o.status.success() => (
+                true,
+                format!("已清除 {bundle_id} 的旧授权记录。请在打开的系统设置里重新勾选 Halo。"),
+            ),
+            Ok(o) => (
+                false,
+                format!(
+                    "清除旧记录失败（{}）。请在系统设置里先取消勾选 Halo、再重新勾选。",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+            ),
+            Err(e) => (
+                false,
+                format!("无法执行 tccutil（{e}）。请在系统设置里先取消勾选 Halo、再重新勾选。"),
+            ),
+        };
+        let trusted = crate::core::paste::request_accessibility_permission();
+        if trusted {
+            detail = "辅助功能已授权，剪贴板自动回贴已可用。".to_string();
+        }
+        tracing::info!(reset, trusted, bundle_id, "修复辅助功能授权");
+        AxRepair {
+            reset,
+            trusted,
+            detail,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        AxRepair {
+            reset: false,
+            trusted: true,
+            detail: "当前平台无需修复辅助功能授权。".to_string(),
+        }
+    }
 }
 
 /// 快捷键格式校验结果（清单 16）：不只回答「能不能解析」，还要给出拒绝原因。

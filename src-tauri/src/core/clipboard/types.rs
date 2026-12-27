@@ -67,6 +67,9 @@ impl ClipContent {
     /// 用于全文检索的纯文本内容。
     pub fn search_text(&self) -> String {
         match self {
+            ClipContent::Text(s) if s.starts_with(crate::core::sensitivity::ENCRYPTED_PREFIX) => {
+                String::new()
+            }
             ClipContent::Text(s) => s.clone(),
             ClipContent::Html(s) => strip_html(s),
             ClipContent::Image { .. } => String::new(),
@@ -77,6 +80,9 @@ impl ClipContent {
     /// 截断预览文本。
     pub fn preview(&self, max_chars: usize) -> String {
         let text = match self {
+            ClipContent::Text(s) if s.starts_with(crate::core::sensitivity::ENCRYPTED_PREFIX) => {
+                return "[已加密敏感内容]".to_string();
+            }
             ClipContent::Text(s) => s.clone(),
             ClipContent::Html(s) => strip_html(s),
             ClipContent::Image { path, .. } => return format!("🖼 {}", path),

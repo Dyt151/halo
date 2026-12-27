@@ -58,7 +58,10 @@ interface ClipStore {
   setClipTag: (id: number, tag: string | null) => Promise<void>;
   /** 回贴；返回值让调用方决定是否收起面板。 */
   paste: (id: number) => Promise<PasteOutcome | null>;
-  copy: (id: number) => Promise<void>;
+  /** 强制以纯文本回贴（丢弃 HTML/富文本格式）。 */
+  pastePlain: (id: number) => Promise<PasteOutcome | null>;
+  /** 复制到剪贴板；返回是否成功，供面板决定自动收起。 */
+  copy: (id: number) => Promise<boolean>;
   remove: (id: number) => Promise<void>;
   removeMany: (ids: number[]) => Promise<void>;
   clearAll: () => Promise<void>;
@@ -333,13 +336,35 @@ export const useClipStore = create<ClipStore>((set, get) => ({
     }
   },
 
+  pastePlain: async (id) => {
+    try {
+      const outcome = await api.pasteClipPlain(id);
+      if (outcome.status === "pasted") {
+        toast("已粘贴为纯文本", { tone: "success" });
+      } else {
+        toast(outcome.reason || "已复制纯文本到剪贴板", {
+          tone: "info",
+          duration: 4200,
+        });
+      }
+      await get().refresh();
+      return outcome;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      toastError(e, "纯文本回贴失败");
+      return null;
+    }
+  },
+
   copy: async (id) => {
     try {
       await api.copyClip(id);
       toast("已复制", { tone: "success" });
+      return true;
     } catch (e) {
       set({ error: errorMessage(e) });
       toastError(e, "复制失败");
+      return false;
     }
   },
 

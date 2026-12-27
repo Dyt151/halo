@@ -121,11 +121,31 @@ impl PasteService {
         self.write_to_clipboard(id, false)
     }
 
+    /// 把指定纯文本写入系统剪贴板（用于「复制图中文字」或划词便签复制，不触发回声入库）。
+    pub fn copy_plain_text(&self, text: &str) -> CommandResult<()> {
+        self.write_port(&ClipContent::Text(text.to_string()))
+    }
+
+    /// 把指定图片文件写入系统剪贴板（用于原生截图贴屏后点击「复制 / ⌘C」，不触发回声入库）。
+    pub fn copy_image_file(&self, path: &str, width: u32, height: u32) -> CommandResult<()> {
+        self.write_port(&ClipContent::Image {
+            path: path.to_string(),
+            width,
+            height,
+        })
+    }
+
     /// 回贴：写回剪贴板 + 模拟 `Cmd+V`（无权限时降级为仅复制）。
     /// 若 `paste_as_plain` 开启，丢弃富文本/HTML，仅写入纯文本。
     pub fn paste(&self, id: i64) -> CommandResult<PasteOutcome> {
         let as_plain = self.config.get().paste_as_plain;
         self.write_to_clipboard(id, as_plain)?;
+        self.trigger_or_copied_only()
+    }
+
+    /// 强制以纯文本回贴（丢弃 HTML / 富文本样式）。
+    pub fn paste_plain(&self, id: i64) -> CommandResult<PasteOutcome> {
+        self.write_to_clipboard(id, true)?;
         self.trigger_or_copied_only()
     }
 
@@ -158,10 +178,12 @@ impl PasteService {
     /// 读取历史并写回剪贴板；`as_plain` 为 true 时先规约为纯文本。
     fn write_to_clipboard(&self, id: i64, as_plain: bool) -> CommandResult<ClipContent> {
         let item = self.history.get(id)?;
+        let decrypted = crate::core::sensitivity::decrypt_content(&item.content)
+            .map_err(|msg| AppError::new(1005, msg))?;
         let mut content = if as_plain {
-            plain_content(&item.content)
+            plain_content(&decrypted)
         } else {
-            item.content.clone()
+            decrypted
         };
         // 对标 iCopy：写回前去除文本尾部空白/换行（避免回贴带一串多余空行）。
         if self.config.get().paste_trim_trailing {

@@ -2,15 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::convert::format::ConvertFormat;
-use crate::core::convert::preset;
-
-use ring::{
-    docs_extensions, is_untouched_stock, kept, merge_back_into_front, normalize_profiles,
-    normalize_ring_list, prev_default_back, stock_content, LEGACY_DEFAULT_BACK,
-    LEGACY_DEFAULT_FRONT, PREV_DEFAULT_BACK, PREV_DEFAULT_FRONT,
-};
-
 /// 历史条数默认上限。
 pub const DEFAULT_MAX_ITEMS: u32 = 2000;
 /// 历史容量默认上限（字节）。
@@ -33,11 +24,8 @@ pub enum SensitivityPolicy {
     Flag,
     /// 识别为敏感内容后不入库。
     Ignore,
-    /// 加密后入库（应用层 AEAD）。
-    ///
-    /// **尚未实现**：本地字段级加密需要 Keychain 主密钥（见 README「已知限制」）。
-    /// 在它落地前行为与 [`Self::Mask`] 一致 —— 宁可降级为脱敏，也不能按明文入库
-    /// 让这个选项变成谎话（见 `state.rs::ingest_clip_event`）。
+    /// 加密后入库（ChaCha20-Poly1305 AEAD，32 字节主密钥存系统钥匙串；
+    /// 列表预览与搜索索引不存明文，复制/回贴时透明解密）。
     Encrypt,
 }
 
@@ -116,15 +104,27 @@ pub struct Config {
     /// 按 App 黑名单（来源 App 名命中则跳过入库）。
     #[serde(default)]
     pub app_blacklist: Vec<String>,
-    /// 环形转换（Finder 现场转换）配置。
-    #[serde(default)]
-    pub ring: RingConfig,
-    /// 转换预设库（环形动作引用的配方都在这里）。
-    #[serde(default)]
-    pub conversion: ConversionConfig,
     /// 状态栏图标与下拉面板。
     #[serde(default)]
     pub statusbar: StatusBarConfig,
+    /// 刘海分屏岛开关（拖动窗口到物理刘海弹出分屏布局岛）。
+    #[serde(default = "default_true")]
+    pub snap_island_enabled: bool,
+    /// 刘海分屏窗口间距（逻辑像素，0–24）。
+    #[serde(default = "default_snap_gap")]
+    pub snap_gap: u32,
+    /// 刘海文件暂存架与隔空投送开关（拖文件到刘海暂存/AirDrop）。
+    #[serde(default = "default_true")]
+    pub notch_shelf_enabled: bool,
+    /// 划词 AI 浮条开关（选中任意文本弹出 AI 解读/翻译/总结/贴屏/复制）。
+    #[serde(default = "default_true")]
+    pub selection_bar_enabled: bool,
+    /// 划词与截图 AI 投递目标（`"siri"` = 系统 Siri AI，`"gemini"` = Gemini.app）。
+    #[serde(default = "default_selection_ai_target")]
+    pub selection_ai_target: String,
+    /// iCloud 跨设备双向联动开关（Mac ↔ iPhone 收件箱、最近截图/文本/收藏与多 Mac 快照）。
+    #[serde(default = "default_true")]
+    pub icloud_sync_enabled: bool,
     /// 上次停留的设置分区（任务 1：主窗口默认打开上次分区）。
     #[serde(default = "default_settings_section")]
     pub last_settings_section: String,
@@ -171,6 +171,14 @@ fn default_settings_section() -> String {
     "general".to_string()
 }
 
+fn default_snap_gap() -> u32 {
+    8
+}
+
+fn default_selection_ai_target() -> String {
+    "gemini".to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -197,183 +205,26 @@ impl Default for Config {
             text_preview: default_text_preview(),
             history_ttl_days: 0,
             app_blacklist: Vec::new(),
-            ring: RingConfig::default(),
-            conversion: ConversionConfig::with_builtins(),
             statusbar: StatusBarConfig::default(),
+            snap_island_enabled: true,
+            snap_gap: default_snap_gap(),
+            notch_shelf_enabled: true,
+            selection_bar_enabled: true,
+            selection_ai_target: default_selection_ai_target(),
+            icloud_sync_enabled: true,
             last_settings_section: default_settings_section(),
         }
     }
 }
 
 impl Config {
-    /// 迁移旧配置到预设模型（README「三、环形文件转换」）。
-    ///
-    /// 处理三件事，处理完把旧字段清空，因此**可重复调用**：
-    /// 1. 预设库为空 → 补内置预设；
-    /// 2. 旧的全局 `ring.jpeg_quality` → 只写进 `img.jpg` 这一条配方；
-    /// 3. 旧的全局 `ring.dest_dir` → 所有还没设输出目录的预设。
-    ///
-    /// 另外把旧的裸格式 id（`"jpg"`）重写成预设 id（`"img.jpg"`）：圆环顺序表
-    /// 从此只存预设 id，找不到的预设按内置补回来，保证扇区不会「点了没反应」。
+    /// 规范化配置（可重复调用）。
     pub fn migrate(&mut self) {
-        let mut presets = if self.conversion.presets.is_empty() {
-            preset::builtin_presets()
-        } else {
-            std::mem::take(&mut self.conversion.presets)
-        };
-        // 去重：以先出现的为准，避免 UI 里两条同 id 的配方互相覆盖。
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        presets.retain(|p| !p.id.trim().is_empty() && seen.insert(p.id.clone()));
-
-        // 本版删掉了用不到的格式：内置预设只保留当前仍提供的 id，用户自建的
-        // （builtin = false）一律保留。删掉的内置 id 不会再被下面的补全逻辑复活。
-        presets.retain(|p| !p.builtin || preset::BUILTIN_IDS.contains(&p.id.as_str()));
-
-        // 版本升级：本版新增的内置预设补进用户库（新增格式的动作才可选）。
-        // 旧版内置 id 缺席视为用户删过，不复活。
-        for builtin in preset::builtin_presets() {
-            if seen.contains(&builtin.id)
-                || preset::LEGACY_BUILTIN_IDS.contains(&builtin.id.as_str())
-            {
-                continue;
-            }
-            seen.insert(builtin.id.clone());
-            presets.push(builtin);
-        }
-
-        if let Some(quality) = self.ring.legacy_jpeg_quality.take() {
-            let quality = quality.clamp(1, 100);
-            if let Some(p) = presets.iter_mut().find(|p| p.id == "img.jpg") {
-                p.image.jpeg_quality = quality;
-                if p.builtin {
-                    p.name = preset::default_preset_name(ConvertFormat::Jpg, quality);
-                }
-            }
-        }
-
-        let legacy_dir = self.ring.legacy_dest_dir.take().unwrap_or_default();
-        let legacy_dir = legacy_dir.trim().to_string();
-        if !legacy_dir.is_empty() {
-            for p in presets.iter_mut() {
-                if p.output.dir.trim().is_empty() {
-                    p.output.dir = legacy_dir.clone();
-                }
-            }
-        }
-
-        // 旧「正 / 背面」→ 文件类型 Profile（Filee 行为）。
-        //
-        // 背面已取消：从未自订过的旧默认布局（含上一版正面 5 项 + 背面 7 项）
-        // 直接升级到新的正面默认（新增格式、文档目标全部开箱可见）；用户自己
-        // 排过的旧配置保持合并后的顺序，只做「背面追加到正面」的去重合并。
-        if self.ring.profiles.is_empty() {
-            let mut front = self
-                .ring
-                .legacy_actions
-                .take()
-                .unwrap_or_else(preset::default_front_actions);
-            let mut back = self
-                .ring
-                .legacy_back_actions
-                .take()
-                .unwrap_or_else(|| prev_default_back().to_vec());
-            normalize_ring_list(&mut front, &mut presets, true);
-            normalize_ring_list(&mut back, &mut presets, false);
-
-            // 旧默认布局把 `doc.md` 放到了背面：选一个 `.txt` 时正面只剩 HTML（图片
-            // 预设对 txt 无路由，txt 本身又是目标），盘上看着就像只剩一个动作。只在
-            // 顺序「完全等于旧默认（或上一版默认）」时升级，用户自己排过的顺序一律不动。
-            let untouched_default = (front == kept(&LEGACY_DEFAULT_FRONT)
-                && back == kept(&LEGACY_DEFAULT_BACK))
-                || (front == kept(&PREV_DEFAULT_FRONT) && back == kept(&PREV_DEFAULT_BACK))
-                // 全新配置（旧字段缺省）：正面/背面恰好是两版默认值，按出厂盘建。
-                || (front == preset::default_front_actions()
-                    && back == kept(&PREV_DEFAULT_BACK));
-            if untouched_default {
-                self.ring.profiles = RingProfile::stock();
-            } else {
-                let mut merged = front;
-                for id in &back {
-                    if !merged.contains(id) {
-                        merged.push(id.clone());
-                    }
-                }
-                merged.truncate(MAX_PROFILE_SLICES);
-                self.ring.profiles = RingProfile::seeds(&merged, &presets);
-            }
-        } else {
-            // 已经建过 Profile 的旧配置（上一版曾把正/背面拆成两张盘）。
-            //
-            // 背面并入正面（去重、截断），没动过的出厂盘升级到新的正面默认，
-            // 让新增格式开箱可见；用户自己排过的盘一律不动。
-            for profile in &mut self.ring.profiles {
-                if is_untouched_stock(profile) {
-                    profile.preset_ids = stock_content(&profile.id);
-                    profile.back_ids.clear();
-                } else {
-                    merge_back_into_front(profile);
-                }
-            }
-            self.ring.legacy_actions = None;
-            self.ring.legacy_back_actions = None;
-        }
-        normalize_profiles(&mut self.ring.profiles, &mut presets);
-
-        // 恰好是出厂三盘（没有自建盘）→ 补「文档」盘：新盘没有旧数据可保留，
-        // 直接按默认内容建。位置放在混合兜底之前，保证匹配优先级正确。
-        let ids: std::collections::HashSet<&str> =
-            self.ring.profiles.iter().map(|p| p.id.as_str()).collect();
-        if ids.len() == 3 && ids.contains("images") && ids.contains("text") && ids.contains("mixed")
-        {
-            let docs = RingProfile {
-                id: "docs".to_string(),
-                name: "文档".to_string(),
-                extensions: docs_extensions(),
-                kind: RingProfileKind::Normal,
-                preset_ids: stock_content("docs"),
-                back_ids: Vec::new(),
-            };
-            let pos = self
-                .ring
-                .profiles
-                .iter()
-                .position(|p| p.kind == RingProfileKind::MixedFallback)
-                .unwrap_or(self.ring.profiles.len());
-            self.ring.profiles.insert(pos, docs);
-        }
-
-        let mut last = Vec::with_capacity(self.ring.last_action.len());
-        for (category, raw) in self.ring.last_action.iter() {
-            // 与顺序表同理：自建预设 id 必须原样保住，只有旧格式名才映射。
-            let id = if presets.iter().any(|p| p.id == *raw) {
-                raw.clone()
-            } else {
-                let Some(mapped) = preset::resolve_action_id(raw) else {
-                    continue;
-                };
-                if !presets.iter().any(|p| p.id == mapped) {
-                    continue;
-                }
-                mapped
-            };
-            if last
-                .iter()
-                .any(|(c, i): &(String, String)| c == category && i == &id)
-            {
-                continue;
-            }
-            last.push((category.clone(), id));
-        }
-        self.ring.last_action = last;
-
-        self.conversion.presets = presets;
-
         self.statusbar.normalize();
     }
 }
 
 mod hotkey;
-mod ring;
 mod statusbar;
 mod sync;
 
@@ -382,7 +233,5 @@ mod tests;
 
 pub use hotkey::HotkeyConfig;
 pub(crate) use hotkey::default_toggle_hotkey;
-pub use ring::{ConversionConfig, RingConfig, RingProfile, RingProfileKind, MAX_PROFILE_SLICES};
-pub(crate) use ring::stock_extensions;
 pub use statusbar::StatusBarConfig;
 pub use sync::{SyncConfig, SyncCredentials, SyncProviderKind};

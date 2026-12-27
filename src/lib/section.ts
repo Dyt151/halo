@@ -18,14 +18,11 @@ export function normalizeSection(raw: string | null | undefined): MainPage | nul
     // 旧别名：最早的设置页就叫「设置」。
     case "settings":
       return "general";
-    // 旧别名：转换页后来改名成「环形转换」。
+    // 已下线的分区：环形转换 / 转换 / 权限 / 快捷键 / 快捷回复 / 模块。
+    // 旧配置（last_settings_section）或旧深链仍可能带这几个值，落到「通用」而不是白屏。
     case "convert":
-      return "ring";
-    // 权限页已并入通用页：旧值落到通用，而不是一个已经不存在的页面。
+    case "ring":
     case "permissions":
-      return "general";
-    // 已下线的分区：快捷键 / 快捷回复 / 模块。旧配置（last_settings_section）
-    // 或旧深链仍可能带这几个值，落到「通用」而不是白屏。
     case "hotkeys":
     case "replies":
     case "modules":
@@ -33,7 +30,6 @@ export function normalizeSection(raw: string | null | undefined): MainPage | nul
     case "history":
     case "general":
     case "clipboard":
-    case "ring":
     case "context-menu":
     case "statusbar":
     case "sync":

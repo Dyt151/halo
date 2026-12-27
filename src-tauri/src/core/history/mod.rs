@@ -36,11 +36,18 @@ pub struct HistoryService {
     undo: Arc<Mutex<UndoStack>>,
 }
 
+/// 撤销/重做栈条目：连同图片 OCR `search_text` 一并保存，⌘Z 撤销后图片搜字与摘要不丢失。
+#[derive(Clone)]
+struct UndoEntry {
+    item: ClipItem,
+    search_text: String,
+}
+
 /// 撤销/重做双向栈（容量固定，按时间淘汰最旧的）。
 #[derive(Default)]
 struct UndoStack {
-    undo: Vec<ClipItem>,
-    redo: Vec<ClipItem>,
+    undo: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
 }
 
 /// 单次查询返回的最大条数（防止调用方传入天文数字的 `limit`）。

@@ -23,12 +23,57 @@ const VOICE_CMD_TOP_RATIO: f64 = 0.22;
 static VOICE_CMD_SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
 static VOICE_CMD_FOCUSED: AtomicBool = AtomicBool::new(false);
 
+/// 按需懒创建语音指令条 WebView，首次唤出时再预热 App 索引，平时零内存占用。
+fn ensure_voice_cmd_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window(VOICE_CMD_LABEL) {
+        return Some(existing);
+    }
+    std::thread::spawn(|| {
+        let _ = crate::core::appindex::installed();
+    });
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        VOICE_CMD_LABEL,
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Halo 语音指令")
+    .inner_size(VOICE_CMD_WIDTH, VOICE_CMD_HEIGHT)
+    .min_inner_size(320.0, 88.0)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .closable(false)
+    .fullscreen(false)
+    .decorations(false)
+    .transparent(true)
+    .background_color(tauri::window::Color(0, 0, 0, 0))
+    .shadow(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .accept_first_mouse(true)
+    .visible(false)
+    .visible_on_all_workspaces(true);
+    let bar = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!("懒创建语音指令条失败: {e}");
+            return None;
+        }
+    };
+    let theme = app.state::<crate::state::AppState>().config.get().theme;
+    apply_material(&bar, panel_material(), 16.0);
+    allow_over_fullscreen(&bar);
+    prepare_panel_host(&bar);
+    sync_theme_for_window(&bar, &theme);
+    Some(bar)
+}
+
 /// 弹出指令条：先记下用户正在用的 App，再抢键盘焦点。
 ///
 /// `remember_frontmost_app()` 必须在 `set_focus()` 之前——粘贴栈顶这条指令要把字贴回
 /// 原来那个 App，晚一步取到的前台就是 Halo 自己。
 pub fn show_voice_cmd(app: &AppHandle) {
-    let Some(bar) = app.get_webview_window(VOICE_CMD_LABEL) else {
+    let Some(bar) = ensure_voice_cmd_window(app) else {
         tracing::warn!("语音指令条窗口不存在");
         return;
     };

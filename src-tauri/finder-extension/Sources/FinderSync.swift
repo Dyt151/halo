@@ -10,12 +10,14 @@ import FinderSync
 private let extensionBundleIdentifier = "com.halo.desktop.FinderExtension"
 private let appGroupIdentifier = "group.com.halo.desktop"
 private let wakeURLString = "halo-finder://wake"
+private let actionURLPrefix = "halo-finder://action?payload="
 private let queueFolderName = "HaloFinder/Requests"
 
 // 动作名必须与 Rust `ServiceAction::message()` 一致。
 private enum Action: String {
     case newTextFile
     case newMarkdownFile
+    case copyPath
     case openInTerminal
 }
 
@@ -98,6 +100,7 @@ final class HaloFinderSync: FIFinderSync {
         addItem(to: menu, title: "新建 Markdown 文件 (.md)", selector: #selector(createMarkdownFile(_:)), symbol: "doc.plaintext")
 
         menu.addItem(.separator())
+        addItem(to: menu, title: "复制路径", selector: #selector(copyPath(_:)), symbol: "doc.on.clipboard")
         addItem(to: menu, title: "在终端中打开", selector: #selector(openInTerminal(_:)), symbol: "terminal")
 
         // 环形转换不放进右键菜单：运行态唯一入口是 Finder 里 Option＋左键拖动。
@@ -127,6 +130,10 @@ final class HaloFinderSync: FIFinderSync {
         run(.newMarkdownFile)
     }
 
+    @objc private func copyPath(_ sender: NSMenuItem) {
+        run(.copyPath)
+    }
+
     @objc private func openInTerminal(_ sender: NSMenuItem) {
         run(.openInTerminal)
     }
@@ -147,23 +154,62 @@ final class HaloFinderSync: FIFinderSync {
     }
 
     private func enqueue(action: Action, paths: [String], container: String?) {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        // 复制路径支持多选（最多保留 32 项）；其余动作只需要解析目录，保留前 8 项防止 URL 过长。
+        let limit = (action == .copyPath) ? 32 : 8
+        let trimmedPaths = Array(paths.prefix(limit))
+        let payload: [String: Any] = [
+            "id": UUID().uuidString,
+            "action": action.rawValue,
+            "paths": trimmedPaths,
+            "container": container ?? "",
+            "created_at": nowMs,
+        ]
+
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: payload, options: [])
+        } catch {
+            log("payload serialize failed: \(error.localizedDescription)")
+            return
+        }
+
+        // 主通道：直接通过自定义 URL scheme 传给主程序。
+        // macOS 14+ 的 App Data Protection 会拦住非沙盒主程序读取
+        // `~/Library/Containers/<ext>/` 目录，导致文件队列永远收不到；
+        // URL scheme 经 LaunchServices 投递，不碰容器目录且 0 延迟。
+        let encoded = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+
+        if let actionURL = URL(string: actionURLPrefix + encoded) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.addsToRecentItems = false
+            NSWorkspace.shared.open(actionURL, configuration: config) { _, error in
+                if let error {
+                    self.log("URL dispatch failed (\(error.localizedDescription)); falling back to queue")
+                    self.writeQueueFallback(data: data, action: action, paths: trimmedPaths, container: container)
+                } else {
+                    self.log("dispatched \(action.rawValue) via URL paths=\(trimmedPaths.count) container=\(container ?? "-")")
+                }
+            }
+            return
+        }
+
+        writeQueueFallback(data: data, action: action, paths: trimmedPaths, container: container)
+    }
+
+    private func writeQueueFallback(data: Data, action: Action, paths: [String], container: String?) {
         guard let directory = requestDirectory() else {
             log("no writable queue directory for action \(action.rawValue)")
             return
         }
 
-        let payload: [String: Any] = [
-            "action": action.rawValue,
-            "paths": paths,
-            "container": container ?? "",
-            "created_at": Int(Date().timeIntervalSince1970 * 1000),
-        ]
-
         do {
-            let data = try JSONSerialization.data(withJSONObject: payload, options: [])
             let name = "\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString).json"
             let url = directory.appendingPathComponent(name)
-            // .atomic 先写临时文件再改名，主程序的轮询不会读到半截 JSON。
             try data.write(to: url, options: .atomic)
             log("queued \(action.rawValue) paths=\(paths.count) container=\(container ?? "-")")
         } catch {
@@ -175,12 +221,16 @@ final class HaloFinderSync: FIFinderSync {
     }
 
     /// 扩展是沙盒进程，不能直接 `openApplication`；自定义 URL scheme 由
-    /// LaunchServices 唤醒主程序。主程序本来就在常驻时，这一步只是让轮询
-    /// 立刻被触发；即使失败，轮询仍会取走请求。
+    /// LaunchServices 唤醒主程序。
     private func wakeMainApp() {
         guard let url = URL(string: wakeURLString) else { return }
-        if !NSWorkspace.shared.open(url) {
-            log("wake URL rejected; request will wait for the poller")
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.addsToRecentItems = false
+        NSWorkspace.shared.open(url, configuration: config) { _, error in
+            if let error {
+                self.log("wake URL rejected: \(error.localizedDescription)")
+            }
         }
     }
 

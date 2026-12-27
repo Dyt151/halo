@@ -1,4 +1,4 @@
-//! FTS5 查询构造：根据 `HistoryQuery` 生成 SQL 与绑定参数。
+//! FTS5（trigram）+ 短词 LIKE 查询构造：根据 `HistoryQuery` 生成 SQL 与绑定参数。
 
 use rusqlite::types::Value;
 
@@ -13,7 +13,26 @@ pub fn fts_query(keyword: &str) -> String {
         .join(" ")
 }
 
+/// 转义 SQLite `LIKE ... ESCAPE '\'` 里的通配符，构造 `%escaped%`。
+fn like_pattern(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    out.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 /// 构造历史查询语句与参数。
+///
+/// `clips_fts` 使用 `trigram` 分词器：
+/// - 长度 ≥ 3 个字符的词走 FTS5 `MATCH`，支持中英文任意子串检索；
+/// - 长度 1–2 个字符的短词（trigram 索引不覆盖）自动降级为 `LIKE` 子串匹配，
+///   避免搜「你好」「风电」「AI」这类高频短词返回空列表。
 ///
 /// 返回 `(sql, params)`，sql 以 `SELECT` 开头（调用方负责追加排序/分页）。
 pub fn build_query(q: &HistoryQuery) -> (String, Vec<Value>) {
@@ -28,9 +47,28 @@ pub fn build_query(q: &HistoryQuery) -> (String, Vec<Value>) {
 
     if let Some(keyword) = q.keyword.as_deref().map(str::trim) {
         if !keyword.is_empty() {
-            let fts = fts_query(keyword);
-            wheres.push("c.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?)".into());
-            params.push(Value::Text(fts));
+            let mut fts_terms = Vec::new();
+            let mut short_terms = Vec::new();
+            for term in keyword.split_whitespace() {
+                if term.chars().count() >= 3 {
+                    fts_terms.push(term);
+                } else {
+                    short_terms.push(term);
+                }
+            }
+            if !fts_terms.is_empty() {
+                let fts = fts_query(&fts_terms.join(" "));
+                wheres.push("c.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?)".into());
+                params.push(Value::Text(fts));
+            }
+            for short in short_terms {
+                let pat = like_pattern(short);
+                wheres.push(
+                    "(c.preview LIKE ? ESCAPE '\\' OR c.search_text LIKE ? ESCAPE '\\')".into(),
+                );
+                params.push(Value::Text(pat.clone()));
+                params.push(Value::Text(pat));
+            }
         }
     }
 

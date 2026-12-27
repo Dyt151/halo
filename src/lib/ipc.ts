@@ -3,13 +3,10 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { toApiError } from "./errors";
 import type {
-  AutoSwitchConfig,
-  AutoSwitchState,
   ClipContent,
   ClipItem,
   Config,
   ContributionEntry,
-  ConversionJob,
   ExportResult,
   ImportResult,
   HistoryQuery,
@@ -17,8 +14,6 @@ import type {
   ModuleManifest,
   ModuleRecord,
   PasteOutcome,
-  RingSnapshot,
-  GestureStatus,
   AxRepair,
   StackPasteAllResult,
   SyncStatus,
@@ -31,11 +26,6 @@ import type {
   StatusBarChargeToFullState,
   StatusBarAudioLevels,
   StatusBarWifiScan,
-  StatusBarProxyPage,
-  StatusBarProxySpeed,
-  StatusBarProxyNode,
-  StatusBarProxyOutcome,
-  ProxyMode,
   SayAllState,
   SystemPane,
   AudioScope,
@@ -52,6 +42,26 @@ export interface SyncSettingsInput {
   passphrase?: string;
   remote_file: string;
   interval_secs: number;
+}
+
+/** 悬浮贴图/文字便签窗口的元数据（对应 Rust `window::PinImagePayload`）。 */
+export interface PinImagePayload {
+  clip_id: number;
+  kind: "image" | "text";
+  path: string;
+  text: string | null;
+  source_app: string | null;
+  width: number;
+  height: number;
+  initial_width: number;
+  initial_height: number;
+}
+
+/** 防休眠状态（对应 Rust `commands::KeepAwakeStatus`）。 */
+export interface KeepAwakeStatus {
+  active: boolean;
+  remaining_secs: number | null;
+  preset_minutes: number;
 }
 
 /** 快捷键格式/保留键校验结果（对应 Rust `HotkeyCheck`）。 */
@@ -102,7 +112,44 @@ export const api = {
   listClips: (query: HistoryQuery) => invoke<ClipItem[]>("list_clips", { query }),
   getClip: (id: number) => invoke<ClipItem>("get_clip", { id }),
   pasteClip: (id: number) => invoke<PasteOutcome>("paste_clip", { id }),
+  /** 强制以纯文本回贴（丢弃 HTML/富文本格式）。 */
+  pasteClipPlain: (id: number) => invoke<PasteOutcome>("paste_clip_plain", { id }),
   copyClip: (id: number) => invoke<ClipContent>("copy_clip", { id }),
+  /** 识别图片条目中的文字并复制到剪贴板；图片无文字时返回空串。 */
+  copyClipOcr: (id: number) => invoke<string>("copy_clip_ocr", { id }),
+  /** 调用 macOS 原生苹果翻译气泡翻译历史条目（图片自动 OCR 后翻译）。 */
+  translateClip: (id: number) => invoke<boolean>("translate_clip", { id }),
+  /** 把历史图片或文本条目送进 Gemini 迷你对话小窗解读。 */
+  askAiClip: (id: number) => invoke<void>("ask_ai_clip", { id }),
+  /** 通过 macOS 原生隔空投送发送历史图片或文件条目。 */
+  airDropClip: (id: number) => invoke<void>("airdrop_clip", { id }),
+  /** 把历史图片条目发送到共享相簿 / 照片。 */
+  shareClipToAlbum: (id: number) => invoke<void>("share_clip_to_album", { id }),
+  /** 把图片或文本条目贴到屏幕上（创建独立无边框置顶浮窗）。 */
+  pinImageToScreen: (id: number) => invoke<string>("pin_image_to_screen", { id }),
+  /** 贴图窗口读取自身对应的图片/文字元数据。 */
+  getPinImage: () => invoke<PinImagePayload>("get_pin_image"),
+  /** 贴图窗口围绕当前中心等比缩放。 */
+  resizePinWindow: (width: number, height: number) =>
+    invoke<void>("resize_pin_window", { width, height }),
+  /** 关闭当前贴图窗口。 */
+  closePinWindow: () => invoke<void>("close_pin_window"),
+  /** 一键关闭所有贴图窗口。 */
+  closeAllPins: () => invoke<number>("close_all_pins"),
+  /** 复制当前贴图/文字便签内容（同时兼容历史条目与原生截图/划词贴屏）。 */
+  copyPinContent: () => invoke<void>("copy_pin_content"),
+  /** 识别当前图片贴图中的文字并复制到剪贴板（同时兼容历史条目与原生截图贴屏）。 */
+  copyPinOcr: () => invoke<string>("copy_pin_ocr"),
+  /** 调用 macOS 原生翻译气泡翻译当前贴图文字或图片 OCR 内容（返回是否识别到可译文字）。 */
+  pinTranslate: () => invoke<boolean>("pin_translate"),
+  /** 把当前贴图原图或文字便签一键送进 Gemini 迷你小窗解读。 */
+  pinAskAi: () => invoke<void>("pin_ask_ai"),
+  /** 调起 macOS 原生隔空投送发送当前贴图原图。 */
+  pinAirDrop: () => invoke<void>("pin_airdrop"),
+  /** 把当前贴图原图发送到共享相簿 / 照片。 */
+  pinShareToAlbum: () => invoke<void>("pin_share_to_album"),
+  /** 把当前图片贴图另存到桌面，返回文件名。 */
+  savePinImage: () => invoke<string>("save_pin_image"),
   deleteClip: (id: number) => invoke<void>("delete_clip", { id }),
   clearClips: () => invoke<void>("clear_clips"),
   undo: () => invoke<ClipItem | null>("undo"),
@@ -153,10 +200,8 @@ export const api = {
   /** 系统「降低透明度」是否开启（`NSWorkspace` 读数，CSS 媒体查询的兜底）。 */
   reduceTransparency: () => invoke<boolean>("reduce_transparency"),  /** 主动请求辅助功能授权：系统弹窗并把 Halo 加进白名单（只由按钮调用）。 */
   requestAccessibility: () => invoke<boolean>("request_accessibility"),
-  /** 环形手势现场状态：开关/授权/监听/前台条件 + 最近一次没反应的原因。 */
-  ringGestureStatus: () => invoke<GestureStatus>("ring_gesture_status"),
   /** 修复辅助功能授权：清掉失效的 TCC 记录后重新登记（重置后需重新勾选）。 */
-  ringGestureRepair: () => invoke<AxRepair>("ring_gesture_repair"),
+  repairAccessibility: () => invoke<AxRepair>("repair_accessibility"),
   loginItemStatus: () =>
     invoke<{ supported: boolean; enabled: boolean; requires_approval: boolean }>(
       "login_item_status",
@@ -203,28 +248,7 @@ export const api = {
     invoke<FinderIntegrationStatus>("finder_integration_status"),
   setFinderExtensionEnabled: (enabled: boolean) =>
     invoke<FinderIntegrationStatus>("set_finder_extension_enabled", { enabled }),
-
-  // ---------- 格式转换 ----------
-  /**
-   * 按预设批量转换（动作身份是预设 id，不再是格式名）。
-   *
-   * 阻塞到全部文件出结果；进度另外通过 `convert://progress` 事件推送。
-   */
-  convertRun: (paths: string[], presetId: string) =>
-    invoke<ConversionJob>("convert_run", { paths, presetId }),
-  /** 取消正在运行的转换（返回是否真有任务被取消）。 */
-  convertCancel: () => invoke<boolean>("convert_cancel"),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
-
-  // ---------- 环形转换（ring 窗口 ↔ 会话状态机） ----------
-  /** ring 窗口挂载/收到更新事件时拉取当前会话快照。 */
-  ringSnapshot: () => invoke<RingSnapshot>("ring_snapshot"),
-  /** 用户在环形盘选定动作（动作 id = 预设 id）。 */
-  ringExecute: (actionId: string) => invoke<void>("ring_execute", { actionId }),
-  /** 取消环形盘（Esc / 点外部 / 失焦）。 */
-  ringCancel: () => invoke<void>("ring_cancel"),
-  /** 结果动画播完后收起环形盘（原地成功/失败反馈结束）。 */
-  ringDismiss: () => invoke<void>("ring_dismiss"),
 
   // ---------- 状态栏（菜单栏图标 ↔ 下拉面板） ----------
   /** 一次拉齐：输出/输入音量、电池、输入法、未接入能力。 */
@@ -267,35 +291,6 @@ export const api = {
     invoke<number>("statusbar_cancel_charge_to_full"),
   /** Wi‑Fi 二级页读数：含一次全信道扫描（一秒上下），只在打开页面/点刷新时调。 */
   statusBarWifiPage: () => invoke<StatusBarWifiScan>("statusbar_wifi_page"),
-  /**
-   * 代理（VPN）二级页读数：读 FlClash 配置 + 探测控制口 + 回读系统代理三项。
-   * 起几个短命子进程，只在打开页面和点刷新时调，不进两秒一轮的网速轮询。
-   */
-  statusBarProxyPage: () => invoke<StatusBarProxyPage>("statusbar_proxy_page"),
-  /** 代理页可见时的网速：一次控制口请求，或一次 `netstat` 计数差分。 */
-  statusBarProxySpeed: () => invoke<StatusBarProxySpeed>("statusbar_proxy_speed"),
-  /** 流量接管：只改 macOS 系统代理三项，不动路由和 DNS。失败原因在 message 里。 */
-  statusBarProxySetTakeover: (enabled: boolean) =>
-    invoke<StatusBarProxyOutcome>("statusbar_proxy_set_takeover", { enabled }),
-  statusBarProxySetMode: (mode: ProxyMode) =>
-    invoke<StatusBarProxyOutcome>("statusbar_proxy_set_mode", { mode }),
-  statusBarProxySelectNode: (group: string, node: string) =>
-    invoke<StatusBarProxyOutcome>("statusbar_proxy_select_node", { group, node }),
-  /** 测一个组里全部节点的延迟：最坏十几秒，期间页面显示转圈。 */
-  statusBarProxyLatency: (group: string) =>
-    invoke<StatusBarProxyNode[]>("statusbar_proxy_latency", { group }),
-  /** 把 FlClash 带到前台（核心没启动、或要改订阅时由用户自己操作）。 */
-  statusBarProxyOpenApp: () =>
-    invoke<StatusBarProxyOutcome>("statusbar_proxy_open_app"),
-  /** 自动换节点卡片读数：配置 + 后端 + 当前节点 + 最近测速/切换 + 日志。 */
-  statusBarAutoSwitchState: () => invoke<AutoSwitchState>("statusbar_autoswitch_state"),
-  statusBarAutoSwitchSetConfig: (config: AutoSwitchConfig) =>
-    invoke<StatusBarProxyOutcome>("statusbar_autoswitch_set_config", { config }),
-  /** 路由器 OpenClash API 密钥存进钥匙串（不落明文配置）。 */
-  statusBarAutoSwitchSetRouterSecret: (secret: string) =>
-    invoke<StatusBarProxyOutcome>("statusbar_autoswitch_set_router_secret", { secret }),
-  /** 立即跑一轮巡检测速（不等周期），返回最新读数。 */
-  statusBarAutoSwitchCheckNow: () => invoke<AutoSwitchState>("statusbar_autoswitch_check_now"),
   /** 面板可见时的轻量音量读数：让滑条跟随键盘/触控栏音量键。 */
   statusBarAudioLevels: () => invoke<StatusBarAudioLevels>("statusbar_audio_levels"),
   /** 音量提示音的系统总开关（`com.apple.sound.beep.feedback`，缺省即开）。 */
@@ -308,6 +303,11 @@ export const api = {
   statusBarOpenSettings: () => invoke<void>("statusbar_open_settings"),
   /** 前端按实际内容高度回报，窗口据此重新贴到图标下方。 */
   statusBarResize: (height: number) => invoke<void>("statusbar_resize", { height }),
+  /** 读取当前防休眠状态。 */
+  statusBarKeepAwakeState: () => invoke<KeepAwakeStatus>("statusbar_keep_awake_state"),
+  /** 设置防休眠时长（0=关，30/60=分钟，-1=一直）。 */
+  statusBarSetKeepAwake: (minutes: number) =>
+    invoke<KeepAwakeStatus>("statusbar_set_keep_awake", { minutes }),
 
   // ---------- 无线麦 SayAll（第三方 App，Halo 只做入口） ----------
   /** 装没装、在不在跑、它自己的菜单栏图标开关。 */

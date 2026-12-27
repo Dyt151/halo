@@ -49,23 +49,16 @@
   --danger-text: #ff6969;
   --danger-fill: #ff453a;
 
-  /* 材质 */
-  /* 透明度必须留够，否则会遮住底下的 NSVisualEffectView（评审 M3）。 */
-  --material-panel: rgba(20, 22, 26, 0.72);
-  --material-window: rgba(16, 18, 21, 0.82);
-  --material-menu: rgba(28, 31, 37, 0.90);
-  --material-modal: rgba(28, 31, 37, 0.96);
+  /* 材质：配合 macOS 原生液态玻璃（NSGlassEffectView）留足通透度，同时保留高光描边 */
+  --material-panel: rgba(20, 22, 28, 0.36);
+  --material-window: rgba(16, 18, 23, 0.54);
+  --material-menu: rgba(28, 31, 37, 0.86);
+  --material-modal: rgba(28, 31, 37, 0.94);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
 
-  /* 圆环编辑器（设置页）：扇区与标签不能写死白色，浅色外观会看不见。 */
-  --ring-sector-fill: rgba(255, 255, 255, 0.08);
-  --ring-sector-hover: rgba(255, 255, 255, 0.16);
-  --ring-sector-stroke: rgba(255, 255, 255, 0.16);
-  --ring-label: rgba(255, 255, 255, 0.82);
-  --ring-label-active: #e8a33d;
-
-  /* 圆角 */
-  --radius-window-panel: 12px;
-  --radius-window-main: 10px;
+  /* 圆角（与原生 NSGlassEffectView cornerRadius 对齐） */
+  --radius-window-panel: 16px;
+  --radius-window-main: 14px;
 
   /* 动效 */
   --ease-apple: cubic-bezier(0.32, 0.72, 0, 1);
@@ -115,17 +108,11 @@
   --danger-text: #d70015;
   --danger-fill: #ff453a;
 
-  --material-panel: rgba(248, 249, 251, 0.74);
-  --material-window: rgba(250, 250, 252, 0.84);
-  --material-menu: rgba(250, 250, 250, 0.92);
-  --material-modal: rgba(250, 250, 250, 0.97);
-
-  /* 浅色下扇区用淡黑填充，标签用深色文字。 */
-  --ring-sector-fill: rgba(0, 0, 0, 0.05);
-  --ring-sector-hover: rgba(0, 0, 0, 0.09);
-  --ring-sector-stroke: rgba(0, 0, 0, 0.14);
-  --ring-label: rgba(0, 0, 0, 0.8);
-  --ring-label-active: #8a5816;
+  --material-panel: rgba(252, 253, 255, 0.42);
+  --material-window: rgba(250, 251, 253, 0.62);
+  --material-menu: rgba(250, 250, 250, 0.88);
+  --material-modal: rgba(250, 250, 250, 0.95);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.82), inset 0 0 0 0.5px rgba(255, 255, 255, 0.45);
 }
 
 html,
@@ -156,10 +143,8 @@ body {
   }
   .app-surface--panel {
     border-radius: var(--radius-window-panel);
-    /* 真毛玻璃由窗口下的 NSVisualEffectView 提供（评审 M3）：
-       这里只叠一层淡色，`backdrop-filter` 在透明 WKWebView 里采不到桌面，
-       保留它反而会把上面的叠色再模糊一次，所以不再使用。 */
     background: var(--material-panel);
+    box-shadow: var(--glass-rim);
     /* 面板靠滚轮/键盘翻内容，粗滚动条挡视线又丑，直接不画。 */
     scrollbar-width: none;
   }
@@ -168,8 +153,8 @@ body {
   }
   .app-surface--window {
     border-radius: var(--radius-window-main);
-    /* 管理窗口也透出桌面（浅色下是磨砂白），侧边栏再叠一层深色。 */
     background: var(--material-window);
+    box-shadow: var(--glass-rim);
   }
 
   /* ---------- 输入 / 搜索 / 下拉 ---------- */
@@ -426,115 +411,7 @@ body {
   }
 }
 
-@keyframes ring-sector-in {
-  /* 绕**圆心**缩放并带 6° 回正：Filee 行为「从中心缩放并带轻微旋转」。
-   * 首帧不写 opacity:0——同 ring-layer-in，卡住时扇区会彻底消失。 */
-  from {
-    transform: rotate(-6deg) scale(0.18);
-    opacity: 0.35;
-  }
-  to {
-    transform: rotate(0deg) scale(1);
-    opacity: 1;
-  }
-}
-
-/* 点选后扇区向中心收缩，随后才出现进度环（Filee 行为）。 */
-@keyframes ring-collapse {
-  from {
-    transform: scale(1);
-    opacity: 1;
-  }
-  to {
-    transform: scale(0.72);
-    opacity: 0;
-  }
-}
-
-.ring-collapse {
-  animation: ring-collapse 280ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
-}
-
-/* 5s 交接：收缩并淡出，把长任务交给系统通知（Filee 行为约定）。 */
-@keyframes ring-handoff {
-  from {
-    transform: scale(1);
-    opacity: 1;
-  }
-  to {
-    transform: scale(0.86);
-    opacity: 0;
-  }
-}
-
-.ring-layer-in {
-  animation: ring-layer-in 160ms ease-out both;
-}
-
-/* EaseOutBack 等效：轻微过冲后落定（Filee 行为：0.42s / 逐项 0.028s）。 */
-.ring-sector-in {
-  transform-box: view-box;
-  animation: ring-sector-in 420ms cubic-bezier(0.22, 1.36, 0.4, 1) both;
-}
-
-/* 关闭：单扇区 0.16s、逐项延迟 0.01s、EaseInCubic（Filee 行为）。 */
-@keyframes ring-sector-out {
-  from {
-    transform: scale(1);
-    opacity: 1;
-  }
-  to {
-    transform: scale(0.9);
-    opacity: 0;
-  }
-}
-
-.ring-sector-out {
-  transform-box: view-box;
-  animation: ring-sector-out 160ms cubic-bezier(0.4, 0, 1, 1) both;
-}
-
-/* 圆心一起收掉，否则扇区散尽后中间还贴着一块标题。 */
-@keyframes ring-center-out {
-  from {
-    opacity: 1;
-  }
-  to {
-    opacity: 0;
-  }
-}
-
-.ring-center-out {
-  animation: ring-center-out 120ms ease-in both;
-}
-
-.ring-handoff {
-  animation: ring-handoff 220ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
-}
-
-/* 设置页圆环扇区：颜色走变量（WebKit 不支持 fill="var(...)" 这种呈现属性）。 */
-.ring-sector {
-  fill: var(--ring-sector-fill);
-  stroke: var(--ring-sector-stroke);
-}
-
-.ring-sector[data-hover="true"] {
-  fill: var(--ring-sector-hover);
-}
-
-.ring-sector[data-drag="true"] {
-  fill: rgba(232, 163, 61, 0.22);
-  stroke: var(--ring-label-active);
-  stroke-dasharray: 5 4;
-}
-
-/* ================================================================== */
-/* 辅助功能：减弱透明度 / 减弱动态效果                                  */
-/* ================================================================== */
-
-/* 减弱透明度：所有材质变量换成实色，取消 webview 内叠加的模糊。
-   原生毛玻璃仍在窗口下方，但被这层实色完全盖住，桌面不会再透进来。
-   媒体查询与原生读数（`NSWorkspace` → 根节点类）双通道，任一命中即生效。 */
+/* 减弱透明度：所有材质变量换成实色，取消 webview 内叠加的模糊。 */
 @media (prefers-reduced-transparency: reduce) {
   :root,
   :root.light {

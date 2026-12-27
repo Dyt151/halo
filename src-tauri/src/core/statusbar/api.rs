@@ -168,68 +168,6 @@ pub fn set_bluetooth(enabled: bool) -> Result<(), String> {
     platform::set_bluetooth(enabled)
 }
 
-/// VPN 二级页读数：会起几个短命子进程，只能在 worker 线程调用。
-pub fn proxy_page() -> ProxyPage {
-    platform::proxy_page()
-}
-
-/// 面板可见时的网速轮询：一次控制口请求或一次 `netstat`。
-pub fn proxy_speed() -> ProxySpeed {
-    platform::proxy_speed()
-}
-
-/// 流量接管：只改 macOS 系统代理三项，写前快照、写后回读、不一致就回滚。
-pub fn proxy_set_takeover(enabled: bool) -> ProxyOutcome {
-    platform::proxy_set_takeover(enabled)
-}
-
-pub fn proxy_set_mode(mode: &str) -> ProxyOutcome {
-    platform::proxy_set_mode(mode)
-}
-
-pub fn proxy_select_node(group: &str, node: &str) -> ProxyOutcome {
-    platform::proxy_select_node(group, node)
-}
-
-/// 一轮节点延迟测试，最坏十几秒；前端在这段时间里显示转圈。
-pub fn proxy_latency(group: &str) -> Vec<ProxyNode> {
-    platform::proxy_latency(group)
-}
-
-pub fn proxy_open_app() -> ProxyOutcome {
-    platform::proxy_open_app()
-}
-
-/// 接管状态的观察线程：只在「已接管」时确认端口还有没有人听。
-pub fn start_proxy_watcher() {
-    platform::start_proxy_watcher()
-}
-
-pub fn autoswitch_config() -> AutoSwitchConfig {
-    platform::autoswitch_config()
-}
-
-pub fn autoswitch_set_config(config: AutoSwitchConfig) -> ProxyOutcome {
-    platform::autoswitch_set_config(config)
-}
-
-pub fn autoswitch_set_router_secret(secret: String) -> ProxyOutcome {
-    platform::autoswitch_set_router_secret(secret)
-}
-
-pub fn autoswitch_state() -> AutoSwitchState {
-    platform::autoswitch_state()
-}
-
-pub fn autoswitch_check_now() -> AutoSwitchState {
-    platform::autoswitch_check_now()
-}
-
-/// 自动换节点巡检线程：测速发现卡死就在 2 分钟内换节点。
-pub fn start_autoswitch_worker() {
-    platform::start_autoswitch_worker()
-}
-
 /// 申请定位权限（Wi-Fi 名称读取）。返回正版的三态结果；非 macOS 时是 no-op。
 pub fn request_location_permission() -> &'static str {
     platform::request_location_permission()

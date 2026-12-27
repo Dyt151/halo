@@ -33,12 +33,8 @@ pub fn reduce_transparency() -> bool {
     false
 }
 
-/// 把应用主题同步到窗口外观。
-///
-/// webview 的 `:root.light` 只换 CSS 颜色；窗口外观决定原生毛玻璃、
-/// 滚动条与系统控件是浅色还是深色。不同步的话「应用内强制深色 + 系统浅色」
-/// 会得到深色内容浮在磨砂白上。
-pub fn sync_theme(app: &AppHandle, theme: &str) {
+/// 把应用主题同步到指定窗口外观（供懒加载新建的 WebView 首次挂载使用）。
+pub fn sync_theme_for_window(window: &tauri::WebviewWindow, theme: &str) {
     use tauri::Theme;
 
     let theme = match theme {
@@ -46,9 +42,18 @@ pub fn sync_theme(app: &AppHandle, theme: &str) {
         "dark" => Some(Theme::Dark),
         _ => None,
     };
-    for label in ["panel", "traypanel", "main"] {
+    let _ = window.set_theme(theme);
+}
+
+/// 把应用主题同步到窗口外观。
+///
+/// webview 的 `:root.light` 只换 CSS 颜色；窗口外观决定原生毛玻璃、
+/// 滚动条与系统控件是浅色还是深色。不同步的话「应用内强制深色 + 系统浅色」
+/// 会得到深色内容浮在磨砂白上。
+pub fn sync_theme(app: &AppHandle, theme: &str) {
+    for label in ["panel", "traypanel", "cmdbar"] {
         if let Some(window) = app.get_webview_window(label) {
-            let _ = window.set_theme(theme);
+            sync_theme_for_window(&window, theme);
         }
     }
 }

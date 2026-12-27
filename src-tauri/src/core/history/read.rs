@@ -79,6 +79,15 @@ impl HistoryService {
         }
     }
 
+    /// 读取条目的 `search_text`（图片条目用于复用已跑过的 OCR 结果）。
+    pub fn get_search_text(&self, id: i64) -> CommandResult<Option<String>> {
+        let conn = self.db.lock_ok();
+        let text: Option<String> = conn
+            .query_row("SELECT search_text FROM clips WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        Ok(text.filter(|s| !s.trim().is_empty()))
+    }
+
     /// 记录是否存在。
     ///
     /// 供「只关心在不在」的路径用（如压入粘贴堆栈）：走一次 `SELECT 1`，

@@ -44,6 +44,8 @@ export default function VoiceCmdBar() {
   useEffect(() => {
     let disposed = false;
     let unsubscribe: (() => void) | undefined;
+    // 懒创建首开时 `voice-cmd-shown` 早于 React 挂载，这里补做一次初始聚焦。
+    reset();
     void onVoiceCmdShown(() => {
       if (!disposed) reset();
     }).then((fn) => {

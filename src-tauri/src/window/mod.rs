@@ -57,10 +57,9 @@ fn now_ms() -> u64 {
 /// 混算后再乘一次缩放比，Retina 屏（scale = 2）上纵坐标会偏出约 3 倍——
 /// `follow_cursor` 会把面板钳到屏幕底部，浮动盘也会落到屏幕外。
 /// 这里直接用 CoreGraphics 取鼠标事件的全局坐标：原生就是左上原点 + point。
-fn cursor_logical_position(window: &WebviewWindow) -> Option<(f64, f64)> {
+fn cursor_logical_position_global() -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     {
-        let _ = window;
         #[repr(C)]
         struct CGPoint {
             x: f64,
@@ -72,16 +71,13 @@ fn cursor_logical_position(window: &WebviewWindow) -> Option<(f64, f64)> {
             fn CGEventGetLocation(event: *mut std::ffi::c_void) -> CGPoint;
         }
         unsafe {
-            // 源传 NULL = 取当前鼠标状态的一次性快照，不需要辅助功能权限。
             let event = CGEventCreate(std::ptr::null_mut());
             if event.is_null() {
                 return None;
             }
             let point = CGEventGetLocation(event);
-            // CGEvent 是 CF 对象，必须手动释放（每次唤出面板都会走到这里）。
             #[link(name = "CoreFoundation", kind = "framework")]
             extern "C" {
-                // 签名与 `core/statusbar/cf.rs` 里的声明保持一致（同一符号只能有一种原型）。
                 fn CFRelease(cf: *const std::ffi::c_void);
             }
             CFRelease(event.cast_const());
@@ -90,13 +86,43 @@ fn cursor_logical_position(window: &WebviewWindow) -> Option<(f64, f64)> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // 非 macOS 平台 tao 的实现是正确的（物理像素），按窗口缩放比换算即可。
+        None
+    }
+}
+
+fn cursor_logical_position(window: &WebviewWindow) -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        cursor_logical_position_global()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
         window
             .cursor_position()
             .ok()
             .map(|p| (p.x / scale, p.y / scale))
     }
+}
+
+/// 不依赖已有窗口，直接按光标位置从 AppHandle 选出目标显示器（供懒加载前贴图使用）。
+pub(super) fn monitor_at_cursor_app(app: &AppHandle) -> Option<Monitor> {
+    if let Some((cx, cy)) = cursor_logical_position_global() {
+        if let Ok(monitors) = app.available_monitors() {
+            if let Some(hit) = monitors.into_iter().find(|m| {
+                let scale = m.scale_factor().max(1.0);
+                let x = m.position().x as f64 / scale;
+                let y = m.position().y as f64 / scale;
+                let w = m.size().width as f64 / scale;
+                let h = m.size().height as f64 / scale;
+                cx >= x && cx < x + w && cy >= y && cy < y + h
+            }) {
+                return Some(hit);
+            }
+        }
+    }
+    app.primary_monitor().ok().flatten()
 }
 
 /// 找出包含给定逻辑坐标的那块屏（各屏按自身缩放比换算到逻辑坐标）。
@@ -146,21 +172,20 @@ fn set_window_level(window: &WebviewWindow, level: isize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 管理窗口                                                            */
+/* 子模块                                                              */
 /* ------------------------------------------------------------------ */
-
-/// 待跳转页（面板/托盘请求主窗口落到某一页）。
 
 mod cmdbar;
 mod float;
 mod main;
 mod panel;
+mod pin;
 mod tray_panel;
 mod visual;
 
 pub use cmdbar::*;
-pub use float::*;
 pub use main::*;
 pub use panel::*;
+pub use pin::*;
 pub use tray_panel::*;
 pub use visual::*;

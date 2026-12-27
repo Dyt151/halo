@@ -127,14 +127,86 @@ pub fn apply(
         (SensitivityPolicy::Ignore, true) => None,
         (SensitivityPolicy::Mask, true) => Some((true, mask(&content))),
         (SensitivityPolicy::Encrypt, true) => {
-            // 本地字段级加密还没落地（缺 Keychain 主密钥）：宁可降级为
-            // 脱敏，也不能按明文存，否则这个选项就成了谎话。
-            tracing::debug!("sensitivity=encrypt 暂未实现本地加密，本条按脱敏处理");
-            Some((true, mask(&content)))
+            if let Some(encrypted) = encrypt_content(&content) {
+                Some((true, encrypted))
+            } else {
+                // 钥匙串不可用时安全降级为脱敏，绝不明文落盘。
+                tracing::warn!("钥匙串主密钥不可用，本条敏感内容已降级为脱敏");
+                Some((true, mask(&content)))
+            }
         }
         // Flag 与所有非敏感内容：原样入库，`sensitive` 只作标记。
         _ => Some((flagged, content)),
     }
+}
+
+/// 本地加密内容前缀（存进 `ClipContent::Text`，预览与索引绝不暴露明文）。
+pub const ENCRYPTED_PREFIX: &str = "halo-enc:v1:";
+
+/// 判断内容是否为本地加密封装。
+pub fn is_encrypted(content: &ClipContent) -> bool {
+    matches!(content, ClipContent::Text(s) if s.starts_with(ENCRYPTED_PREFIX))
+}
+
+/// 用给定 32 字节密钥对 `ClipContent` 做 ChaCha20-Poly1305 AEAD 加密。
+pub fn encrypt_with_key(content: &ClipContent, key: &[u8; 32]) -> Result<ClipContent, String> {
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, AeadCore, OsRng};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+
+    let plaintext = serde_json::to_vec(content).map_err(|e| e.to_string())?;
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let ciphertext = cipher
+        .encrypt(&nonce, plaintext.as_slice())
+        .map_err(|_| "加密敏感内容失败".to_string())?;
+    let mut payload = Vec::with_capacity(nonce.len() + ciphertext.len());
+    payload.extend_from_slice(nonce.as_slice());
+    payload.extend_from_slice(&ciphertext);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    Ok(ClipContent::Text(format!("{ENCRYPTED_PREFIX}{encoded}")))
+}
+
+/// 用给定 32 字节密钥解密 `ClipContent`；非加密内容原样返回。
+pub fn decrypt_with_key(content: &ClipContent, key: &[u8; 32]) -> Result<ClipContent, String> {
+    use base64::Engine;
+    use chacha20poly1305::aead::Aead;
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+    let ClipContent::Text(raw) = content else {
+        return Ok(content.clone());
+    };
+    let Some(b64) = raw.strip_prefix(ENCRYPTED_PREFIX) else {
+        return Ok(content.clone());
+    };
+    let payload = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| "加密内容格式损坏".to_string())?;
+    if payload.len() <= 12 {
+        return Err("加密内容长度异常".to_string());
+    }
+    let (nonce_bytes, ct) = payload.split_at(12);
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| "解密敏感内容失败（主密钥不匹配或内容被篡改）".to_string())?;
+    serde_json::from_slice(&plaintext).map_err(|e| e.to_string())
+}
+
+/// 使用系统钥匙串主密钥加密内容；钥匙串不可用时返回 `None`。
+pub fn encrypt_content(content: &ClipContent) -> Option<ClipContent> {
+    let key = crate::secrets::local_master_key()?;
+    encrypt_with_key(content, &key).ok()
+}
+
+/// 使用系统钥匙串主密钥解密内容（非加密内容直接原样返回）。
+pub fn decrypt_content(content: &ClipContent) -> Result<ClipContent, String> {
+    if !is_encrypted(content) {
+        return Ok(content.clone());
+    }
+    let key = crate::secrets::local_master_key()
+        .ok_or_else(|| "无法读取钥匙串主密钥，无法解密敏感内容".to_string())?;
+    decrypt_with_key(content, &key)
 }
 
 /// 脱敏：用**原文 hash 的短前缀**代替内容。

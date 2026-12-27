@@ -65,3 +65,21 @@ fn long_text_with_secret_is_not_flagged_by_design() {
     s.push_str(" password=hunter2");
     assert!(!detect(&s));
 }
+
+#[test]
+fn local_encrypt_decrypt_roundtrip_and_hides_preview() {
+    use crate::core::sensitivity::{decrypt_with_key, encrypt_with_key, is_encrypted};
+
+    let key = [42u8; 32];
+    let original = ClipContent::Text("ghp_super_secret_token_123456".to_string());
+    let encrypted = encrypt_with_key(&original, &key).expect("encrypt");
+    assert!(is_encrypted(&encrypted));
+    assert_eq!(encrypted.preview(200), "[已加密敏感内容]");
+    assert_eq!(encrypted.search_text(), "");
+
+    let decrypted = decrypt_with_key(&encrypted, &key).expect("decrypt");
+    assert_eq!(decrypted, original);
+
+    let wrong_key = [7u8; 32];
+    assert!(decrypt_with_key(&encrypted, &wrong_key).is_err());
+}

@@ -12,25 +12,20 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { invokeCommand } from "./ipc";
 
 export const PANEL_WINDOW_LABEL = "panel";
-export const RING_WINDOW_LABEL = "ring";
 export const TRAY_PANEL_WINDOW_LABEL = "traypanel";
 export const VOICE_CMD_WINDOW_LABEL = "cmdbar";
+export const PIN_WINDOW_PREFIX = "pin-";
 
 /**
  * 主窗口的设置分区（评审任务 1–3：主窗口已精简为纯设置中心）。
  *
  * `history` 不在侧边栏一级展示，作为二级页从面板或「设置 → 剪贴板」进入（任务 5）。
  *
- * 快捷键 / 模块 分区已下线（用户只需要面板 + 设置），
- * 旧值由 `MainWindow::normalizeSection` 回落到「通用」。
- *
- * 权限页已并入「通用」：权限与授权是通用页里的一个区块，
- * 旧的 `permissions` 标识同样由 `normalizeSection` 映射到 `general`。
+ * 快捷键 / 模块 / 环形转换 分区已下线，旧值由 `normalizeSection` 回落到「通用」。
  */
 export type MainPage =
   | "general"
   | "clipboard"
-  | "ring"
   | "context-menu"
   | "statusbar"
   | "sync"
@@ -46,11 +41,6 @@ export function isPanelWindow(): boolean {
   return getCurrentWebviewWindow().label === PANEL_WINDOW_LABEL;
 }
 
-/** 当前窗口是否为环形转换盘。 */
-export function isRingWindow(): boolean {
-  return getCurrentWebviewWindow().label === RING_WINDOW_LABEL;
-}
-
 /** 当前窗口是否为菜单栏图标下方的状态栏面板。 */
 export function isTrayPanelWindow(): boolean {
   return getCurrentWebviewWindow().label === TRAY_PANEL_WINDOW_LABEL;
@@ -59,6 +49,11 @@ export function isTrayPanelWindow(): boolean {
 /** 当前窗口是否为语音指令条。 */
 export function isVoiceCmdWindow(): boolean {
   return getCurrentWebviewWindow().label === VOICE_CMD_WINDOW_LABEL;
+}
+
+/** 当前窗口是否为独立悬浮贴图窗口。 */
+export function isPinWindow(): boolean {
+  return getCurrentWebviewWindow().label.startsWith(PIN_WINDOW_PREFIX);
 }
 
 /**

@@ -85,9 +85,51 @@ fn place_tray_panel(window: &WebviewWindow, height: f64) {
     let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
 }
 
+/// 按需懒创建状态栏下拉控制中心 WebView（冷启动不占 WebKit 内存）。
+fn ensure_tray_panel_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("traypanel") {
+        return Some(existing);
+    }
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "traypanel",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Halo 状态栏")
+    .inner_size(TRAY_PANEL_WIDTH, 360.0)
+    .min_inner_size(240.0, 120.0)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .closable(false)
+    .fullscreen(false)
+    .decorations(false)
+    .transparent(true)
+    .background_color(tauri::window::Color(0, 0, 0, 0))
+    .shadow(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .accept_first_mouse(true)
+    .visible(false)
+    .visible_on_all_workspaces(true);
+    let panel = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!("懒创建状态栏面板失败: {e}");
+            return None;
+        }
+    };
+    let theme = app.state::<crate::state::AppState>().config.get().theme;
+    apply_material(&panel, panel_material(), 16.0);
+    allow_over_fullscreen(&panel);
+    prepare_panel_host(&panel);
+    sync_theme_for_window(&panel, &theme);
+    Some(panel)
+}
+
 /// 显示状态栏面板（点菜单栏图标）。
 pub fn show_tray_panel(app: &AppHandle) {
-    let Some(panel) = app.get_webview_window("traypanel") else {
+    let Some(panel) = ensure_tray_panel_window(app) else {
         return;
     };
     place_tray_panel(&panel, TRAY_PANEL_HEIGHT.load(Ordering::SeqCst) as f64);
@@ -128,12 +170,11 @@ pub fn hide_tray_panel(app: &AppHandle) {
 
 /// 点击菜单栏图标：可见则收起，不可见则弹出。
 pub fn toggle_tray_panel(app: &AppHandle) {
-    let Some(panel) = app.get_webview_window("traypanel") else {
-        return;
-    };
-    if panel.is_visible().unwrap_or(false) {
-        hide_tray_panel(app);
-        return;
+    if let Some(panel) = app.get_webview_window("traypanel") {
+        if panel.is_visible().unwrap_or(false) {
+            hide_tray_panel(app);
+            return;
+        }
     }
     // 点图标时窗口会先失焦收起：这次点击的语义是「收起」，不能再弹开。
     if now_ms().saturating_sub(TRAY_PANEL_HIDDEN_AT_MS.load(Ordering::SeqCst)) < 350 {

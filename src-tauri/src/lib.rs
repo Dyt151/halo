@@ -22,7 +22,11 @@ pub mod window;
 #[cfg(test)]
 mod qa_tests;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static LAST_SHOT_HOTKEY_MS: AtomicU64 = AtomicU64::new(0);
 
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutEvent, ShortcutState};
@@ -54,6 +58,21 @@ fn handle_shortcut(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
             window::remember_frontmost_app();
             let _ = state.paste_stack_top();
         }
+        Some(HotkeyAction::Screenshot) => {
+            // macOS Carbon 全局快捷键偶发在 10~20ms 内连发多次 Pressed（键抖/系统重入），
+            // 不去抖会导致第 2 次 Pressed 立刻把刚启动的截图取消掉，表现为“按快捷键没反应”。
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let prev = LAST_SHOT_HOTKEY_MS.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) < 350 {
+                tracing::debug!(delta_ms = now_ms.saturating_sub(prev), "忽略 350ms 内重复截图热键事件");
+                return;
+            }
+            LAST_SHOT_HOTKEY_MS.store(now_ms, Ordering::Relaxed);
+            core::snap::start_screenshot();
+        }
         None => {}
     }
 }
@@ -69,6 +88,44 @@ fn tray_rect_physical(rect: &tauri::Rect) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+/// 把快捷键字符串格式化为 macOS 菜单可读符号（如 `"Command+Shift+A"` → `"⌘⇧A"`）。
+pub fn format_hotkey_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for part in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "control" | "ctrl" => out.push('⌃'),
+            "alt" | "option" => out.push('⌥'),
+            "shift" => out.push('⇧'),
+            "command" | "cmd" | "super" | "meta" => out.push('⌘'),
+            other => out.push_str(&other.to_ascii_uppercase()),
+        }
+    }
+    out
+}
+
+fn screenshot_menu_title(accelerator: &str) -> String {
+    let sym = format_hotkey_label(accelerator);
+    if sym.is_empty() {
+        "截图标注".to_string()
+    } else {
+        format!("截图标注 ({sym})")
+    }
+}
+
+/// 存储菜单栏「截图标注」菜单项句柄，配置热键变更时同步刷新展示文案。
+static TRAY_SHOT_ITEM: std::sync::OnceLock<tauri::menu::MenuItem<tauri::Wry>> =
+    std::sync::OnceLock::new();
+
+pub fn refresh_tray_screenshot_label(accelerator: &str) {
+    if let Some(item) = TRAY_SHOT_ITEM.get() {
+        let _ = item.set_text(screenshot_menu_title(accelerator));
+    }
+}
+
 /// 创建菜单栏图标：左键开合状态栏面板，右键菜单直达关于 / 设置 / 退出。
 ///
 /// 图标不是静态资源，而是按当前系统状态现画的三区模板图（电量环 / 网络 /
@@ -80,12 +137,18 @@ fn create_tray_icon(
     use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let about = MenuItemBuilder::with_id("tray-about", "关于 Halo").build(app)?;
-    let settings = MenuItemBuilder::with_id("tray-settings", "设置…").build(app)?;
+    let shot_item = MenuItemBuilder::with_id(
+        "tray-screenshot",
+        screenshot_menu_title(&config.hotkeys.screenshot),
+    )
+    .build(app)?;
+    let _ = TRAY_SHOT_ITEM.set(shot_item.clone());
+    let panel_item = MenuItemBuilder::with_id("tray-panel", "剪贴板面板").build(app)?;
+    let settings = MenuItemBuilder::with_id("tray-settings", "Halo 设置…").build(app)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItemBuilder::with_id("tray-quit", "退出 Halo").build(app)?;
     let menu = MenuBuilder::new(app)
-        .items(&[&about, &settings, &separator, &quit])
+        .items(&[&shot_item, &panel_item, &settings, &separator, &quit])
         .build()?;
 
     // 建图标这一步绝不读系统状态：`IOBluetoothPreferenceGetControllerPowerState`
@@ -109,9 +172,13 @@ fn create_tray_icon(
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray-about" => window::show_main_window_with_page(app, Some("about".into())),
+            "tray-screenshot" => core::snap::start_screenshot(),
+            "tray-panel" => window::show_panel_window(app),
             "tray-settings" => window::show_main_window_with_page(app, Some("general".into())),
-            "tray-quit" => app.exit(0),
+            "tray-quit" => {
+                crate::core::snap::stop();
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -199,6 +266,8 @@ pub fn run() {
                     tauri_plugin_window_state::StateFlags::all()
                         & !tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
+                // 临时贴图/便签窗口（pin-*）每次尺寸取决于当前图片/文字，绝不能套用上次 pin-1 的旧宽高
+                .with_filter(|label| !label.starts_with(crate::window::PIN_WINDOW_PREFIX))
                 .build(),
         )
         .plugin(
@@ -216,7 +285,25 @@ pub fn run() {
             commands::open_main_window,
             commands::consume_pending_page,
             commands::paste_clip,
+            commands::paste_clip_plain,
             commands::copy_clip,
+            commands::copy_clip_ocr,
+            commands::translate_clip,
+            commands::ask_ai_clip,
+            commands::airdrop_clip,
+            commands::share_clip_to_album,
+            commands::pin_image_to_screen,
+            commands::get_pin_image,
+            commands::resize_pin_window,
+            commands::close_pin_window,
+            commands::close_all_pins,
+            commands::copy_pin_content,
+            commands::copy_pin_ocr,
+            commands::pin_translate,
+            commands::pin_ask_ai,
+            commands::pin_airdrop,
+            commands::pin_share_to_album,
+            commands::save_pin_image,
             commands::delete_clip,
             commands::clear_clips,
             commands::undo,
@@ -258,17 +345,10 @@ pub fn run() {
             commands::read_module_ui,
             commands::finder_integration_status,
             commands::set_finder_extension_enabled,
-            commands::convert_run,
-            commands::convert_cancel,
             commands::reveal_path,
             commands::pick_files,
             commands::pick_directory,
-            commands::ring_snapshot,
-            commands::ring_execute,
-            commands::ring_cancel,
-            commands::ring_dismiss,
-            commands::ring_gesture_status,
-            commands::ring_gesture_repair,
+            commands::repair_accessibility,
             commands::login_item_status,
             commands::set_login_item,
             commands::app_info,
@@ -296,23 +376,14 @@ pub fn run() {
             commands::statusbar_charge_to_full,
             commands::statusbar_cancel_charge_to_full,
             commands::statusbar_wifi_page,
-            commands::statusbar_proxy_page,
-            commands::statusbar_proxy_speed,
-            commands::statusbar_proxy_set_takeover,
-            commands::statusbar_proxy_set_mode,
-            commands::statusbar_proxy_select_node,
-            commands::statusbar_proxy_latency,
-            commands::statusbar_proxy_open_app,
-            commands::statusbar_autoswitch_state,
-            commands::statusbar_autoswitch_set_config,
-            commands::statusbar_autoswitch_set_router_secret,
-            commands::statusbar_autoswitch_check_now,
             commands::statusbar_audio_levels,
             commands::statusbar_volume_feedback_enabled,
             commands::statusbar_open_pane,
             commands::statusbar_hide,
             commands::statusbar_open_settings,
             commands::statusbar_resize,
+            commands::statusbar_keep_awake_state,
+            commands::statusbar_set_keep_awake,
             commands::voice_cmd_execute,
             commands::voice_cmd_hide,
         ])
@@ -331,9 +402,6 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let hotkey = HotkeyManager::new(app_handle.clone());
             let stack = ClipboardStack::new();
-
-            // 环形会话需要进程级 AppHandle（ObjC 服务回调 / 后台线程无 app 参数）。
-            crate::core::ring::RingManager::set_app(app_handle.clone());
 
             // 监控事件通道：发送端存入 AppState，配置改动（启停/轮询间隔）时
             // 需要它把新任务接上（commands::config::apply_monitor）。
@@ -380,15 +448,17 @@ pub fn run() {
             // 未挂载时取 State 会直接 panic（启动阶段按一下快捷键就能崩）。
             app.manage(state);
 
-            // 回收无主图片文件：删除图片条目时为支持 ⌘Z 撤销而故意保留文件，
-            // 真正回收依赖启动时扫一遍（`~/.halo/data/files` 里的孤儿 PNG）。
-            // 要放在监控启动之前：此刻没有新图片写入，不存在「刚写盘还没入库就被删掉」的竞态。
-            let pruned = history.prune_orphan_images();
-            if pruned > 0 {
-                tracing::info!("pruned {pruned} orphan image files");
+            let cfg = config.get();
+            // 回收无主本机旧图片文件（严格只扫描 `~/.halo/data/files/`，绝不动 iCloud 云盘原图）。
+            // 若启用了 iCloud 散件库且当前本地索引为空，则先跳过等待 `icloud::init` 自动重建，
+            // 避免空库误判把尚未迁移的本机旧图清光。
+            if !cfg.icloud_sync_enabled || history.stats().map(|s| s.total).unwrap_or(0) > 0 {
+                let pruned = history.prune_orphan_images();
+                if pruned > 0 {
+                    tracing::info!("pruned {pruned} orphan image files");
+                }
             }
 
-            let cfg = config.get();
             monitor.apply(tx, cfg.poll_interval_ms, cfg.monitor_enabled);
 
             // 快捷键是剪贴板面板的主入口：注册失败必须主动把设置弹出来，
@@ -409,75 +479,20 @@ pub fn run() {
                 window::show_main_window_with_page(&app_handle, Some("general".into()));
             }
 
-            // Option + 左键拖动文件唤起环形盘（macOS 原生事件监听，其他平台 no-op）。
-            // 单按修饰键不是热键，只能靠 CGEventTap 旁听；非 macOS 不实现。
-            crate::core::option_tap::init(&app_handle, cfg.ring.option_tap);
-
             sync.start(cfg.sync.interval_secs);
 
             // 键盘音量键 / 控制中心改音量时的逐步提示音。
             crate::core::statusbar::start_volume_feedback_watcher();
 
-            // 真实毛玻璃：把 NSVisualEffectView 垫到 webview 之下（评审 M3）。
-            // 面板用 HUD 材质（Spotlight 同款），管理窗口用侧边栏材质；
-            // 圆角同时交给这层 view，窗口阴影才不会露出直角（评审 M6）。
-            if let Some(panel) = app.get_webview_window("panel") {
-                crate::window::apply_material(&panel, window::panel_material(), 12.0);
-            }
-            if let Some(main) = app.get_webview_window("main") {
-                crate::window::apply_material(&main, window::window_material(), 10.0);
-            }
-            // 面板要能出现在别的 App 全屏 Space 上：普通 NSWindow 进不去，
-            // 给它配一个真实的 NSPanel 宿主当 Space 锚点（见 window.rs）。
-            if let Some(panel) = app.get_webview_window("panel") {
-                crate::window::prepare_panel_host(&panel);
-            }
-            // 面板/环形盘要在别的 App 全屏时也能显示：补上 Tauri 没设的
-            // FullScreenAuxiliary（否则只出现在桌面 Space）。
-            if let Some(panel) = app.get_webview_window("panel") {
-                crate::window::allow_over_fullscreen(&panel);
-            }
-            if let Some(ring) = app.get_webview_window("ring") {
-                crate::window::allow_over_fullscreen(&ring);
-            }
-            // 状态栏面板：与剪贴板面板同一套 HUD 材质与圆角，只是更窄。
-            // 宿主也要配——全屏浏览器里点菜单栏图标时，它得能进那个 Space。
-            if let Some(tray) = app.get_webview_window("traypanel") {
-                crate::window::apply_material(&tray, window::panel_material(), 12.0);
-                crate::window::allow_over_fullscreen(&tray);
-                crate::window::prepare_panel_host(&tray);
-            }
-            // 语音指令条：能被听写的输入框，必须和剪贴板面板一样能进别人的全屏 Space。
-            if let Some(bar) = app.get_webview_window("cmdbar") {
-                crate::window::apply_material(&bar, window::panel_material(), 12.0);
-                crate::window::allow_over_fullscreen(&bar);
-                crate::window::prepare_panel_host(&bar);
-            }
-            // App 索引先在后台热一遍：第一次说「打开 X」时扫描要读几百个 Info.plist，
-            // 而那条命令跑在主线程，现场扫会让整个 App 卡住半秒。
-            std::thread::spawn(|| {
-                let _ = core::appindex::installed();
-            });
-            // 环形盘不垫材质：窗口里只该有扇区本身，垫了会多出一块灰色圆角底板。
-
-            // 原生外观要与应用内主题同向：强制浅色/深色时窗口外观跟着变，
-            // 毛玻璃、滚动条与系统控件才不会和 webview 内容一深一浅。
-            crate::window::sync_theme(&app_handle, &cfg.theme);
-            // 「降低透明度」变化时通知前端换实色表面（CSS 媒体查询的兜底）。
+            // WebView（panel / traypanel / cmdbar）已全部改为首次唤出按需懒创建，
+            // 启动阶段零 WebKit 进程、零 App 索引扫描，常驻内存大幅下降。
+            // 「降低透明度」变化时通知已挂载的前端换实色表面（CSS 媒体查询的兜底）。
             crate::window::watch_display_preferences(app_handle.clone());
 
             // 菜单栏图标：左键开合状态栏面板，右键菜单直达关于 / 设置 / 退出。
             // 图标是按系统状态现画的三区模板图，之后由重画循环持续更新。
             create_tray_icon(app, &cfg)?;
             core::statusbar::tray::start(app_handle.clone(), config.clone());
-            // 接管状态的观察线程：只在「已接管」时确认那个端口还在监听。核心自己退出后，
-            // 菜单栏提示会转成「代理已失效」，不用等用户打开面板才发现网是不通的。
-            // 没开 VPN 模块就别起——种子读数要问 networksetup，不该为看不见的功能花。
-            if cfg.statusbar.sections.iter().any(|id| id == "vpn") {
-                core::statusbar::start_proxy_watcher();
-            }
-            // 自动换节点巡检：配置关闭时线程空转，开着才测速。
-            core::statusbar::start_autoswitch_worker();
 
             // 输入法切换提示：订阅系统的分布式通知。setup 正在主线程，正好是
             // CoreFoundation 通知回调与 TIS 读数唯一可用的线程。
@@ -488,15 +503,37 @@ pub fn run() {
             // 扩展未启用时轮询空转，不影响启动；主窗口仍保持静默。
             crate::core::services::start_extension_bridge(&app_handle);
 
+            // 桌面增强：刘海分屏岛 + 刘海暂存架（含 iPhone 拍）+ 划词 AI 浮条 + 原生截图标注。
+            crate::core::snap::init_host(app_handle.clone());
+            crate::core::snap::apply_config(cfg.snap_island_enabled, cfg.snap_gap);
+            crate::core::snap::apply_notch_shelf(cfg.notch_shelf_enabled);
+            crate::core::snap::apply_selection_bar(cfg.selection_bar_enabled, &cfg.selection_ai_target);
+
+            // 把配置与运行态写入 `~/.halo/settings-bridge.json`，供「系统设置 → Halo」实时读取；
+            // 同时同步最近图片/文件剪贴索引到 `~/.halo/recent-media.json`，并启动 iCloud 跨设备双向联动。
+            let state_ref = app_handle.state::<AppState>();
+            crate::commands::write_settings_bridge(&state_ref);
+            state_ref.sync_recent_media_bridge();
+            crate::core::icloud::init(state_ref.inner().clone(), cfg.icloud_sync_enabled);
+
             Ok(())
         })
         .on_window_event(|window, event| {
             let label = window.label();
             match event {
-                // 关闭 = 隐藏：两个窗口都不参与退出流程，应用常驻托盘。
+                // 贴图窗口真实关闭释放内存；其余常驻窗口关闭 = 隐藏到后台。
                 tauri::WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    if label.starts_with(crate::window::PIN_WINDOW_PREFIX) {
+                        crate::window::remove_pin_payload(label);
+                    } else {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
+                    if label.starts_with(crate::window::PIN_WINDOW_PREFIX) {
+                        crate::window::remove_pin_payload(label);
+                    }
                 }
                 // 面板失焦即收起（点击桌面/其他 App）；管理窗口保持打开。
                 tauri::WindowEvent::Focused(false) if label == "panel" => {
@@ -519,22 +556,51 @@ pub fn run() {
                 tauri::WindowEvent::Focused(true) if label == "cmdbar" => {
                     window::handle_voice_cmd_focus_gained();
                 }
-                // 环形盘失焦即取消（点外部/切走，任务 22）；转换中不作废已提交任务。
-                tauri::WindowEvent::Focused(false) if label == "ring" => {
-                    crate::core::ring::RingManager::cancel();
-                }
                 _ => {}
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building Halo")
         .run(|_app, _event| {
-            // 再点一次 App（Finder / Spotlight）也是入口之一：macOS 会先发
-            // reopen（对应 applicationShouldHandleReopen:），tao 自己不处理它，
-            // 不接就会变成「双击了图标，什么也没发生」。这里把主窗口请到前台。
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = _event {
-                crate::window::show_main_window(_app);
+            match _event {
+                // 再点一次 App（Finder / Spotlight）也是入口之一：macOS 会先发
+                // reopen（对应 applicationShouldHandleReopen:），tao 自己不处理它，
+                // 不接就会变成「双击了图标，什么也没发生」。这里把主窗口请到前台。
+                tauri::RunEvent::Reopen { .. } => {
+                    crate::window::show_main_window(_app);
+                }
+                // Finder Sync 扩展与系统设置 Halo.prefPane 通过 `halo-finder://` 投递动作与配置。
+                tauri::RunEvent::Opened { urls } => {
+                    for url in urls {
+                        crate::core::services::handle_url(_app, url.as_str());
+                    }
+                }
+                // 菜单栏常驻应用在没有打开任何 WebView 或最后一张贴图关闭时绝不自动退出，
+                // 只有显式 app.exit(0)（code.is_some()）才退出。
+                tauri::RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
+                    api.prevent_exit();
+                }
+                tauri::RunEvent::Exit => {
+                    crate::core::icloud::stop();
+                    crate::core::snap::stop();
+                }
+                _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tray_label_tests {
+    use super::*;
+
+    #[test]
+    fn format_hotkey_label_renders_macos_symbols() {
+        assert_eq!(format_hotkey_label("Command+Shift+A"), "⌘⇧A");
+        assert_eq!(format_hotkey_label("Control+Command+A"), "⌃⌘A");
+        assert_eq!(format_hotkey_label("Option+A"), "⌥A");
+        assert_eq!(format_hotkey_label(""), "");
+        assert_eq!(screenshot_menu_title("Command+Shift+A"), "截图标注 (⌘⇧A)");
+        assert_eq!(screenshot_menu_title(""), "截图标注");
+    }
 }

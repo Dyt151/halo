@@ -5,6 +5,7 @@ pub mod types;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 use tokio::time::{self, Duration};
@@ -13,6 +14,25 @@ use self::platform::{platform_port, ClipboardPort};
 use self::types::{hash_content, ClipContent, ClipEvent};
 use crate::error::AppError;
 use crate::lock_ext::LockExt;
+
+/// 原生划词静默 ⌘C 探测期间的短期监控抑制截止时间戳（毫秒），避免把用户未主动复制的选中文字误录进历史。
+static CLIPBOARD_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 供原生 Objective-C 划词静默探测在发送临时 ⌘C 前短暂抑制剪贴板轮询（上限 1000ms）。
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn halo_clipboard_suppress_ms(ms: u64) {
+    let clamped = ms.min(1000);
+    let until = now_epoch_ms().saturating_add(clamped);
+    CLIPBOARD_SUPPRESS_UNTIL_MS.fetch_max(until, Ordering::SeqCst);
+}
 
 /// 监控器共享状态（可在后台任务间安全克隆）。
 struct MonitorState {
@@ -77,6 +97,9 @@ impl MonitorState {
     }
 
     fn poll_once(&self) -> Result<Option<ClipEvent>, AppError> {
+        if now_epoch_ms() < CLIPBOARD_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let cc = self
             .port
             .change_count()
@@ -245,5 +268,14 @@ mod tests {
         // 我们的回声随后到达，仍然应该被认出来。
         let ours = hash_content(&ClipContent::Text("written by us".to_string()));
         assert!(state.consume_self_write(&ours));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn suppress_window_blocks_poll_temporarily() {
+        let state = MonitorState::new();
+        halo_clipboard_suppress_ms(200);
+        assert!(state.poll_once().unwrap().is_none());
+        CLIPBOARD_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
     }
 }

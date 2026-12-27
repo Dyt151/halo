@@ -71,21 +71,19 @@ fn default_glyph_volume_style() -> String {
 }
 
 /// 面板模块 id（顺序表与设置页共用）。
-pub const STATUSBAR_SECTIONS: [&str; 7] = [
+pub const STATUSBAR_SECTIONS: [&str; 6] = [
     "battery",
     "volume",
     "audio_input",
     "input_source",
     "network",
-    "vpn",
     "bluetooth",
 ];
 
 /// 真正能渲染的模块。
-pub const STATUSBAR_AVAILABLE_SECTIONS: [&str; 7] = [
+pub const STATUSBAR_AVAILABLE_SECTIONS: [&str; 6] = [
     "battery",
     "network",
-    "vpn",
     "bluetooth",
     "volume",
     "audio_input",

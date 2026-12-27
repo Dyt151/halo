@@ -303,9 +303,35 @@ pub(super) fn collect_image_paths_where(
     Ok(())
 }
 
-/// 删除不再被任何图片记录引用的文件（内容寻址后同一文件可被多行共享）。
+/// 判断路径是否允许由本机历史淘汰逻辑删除：
+/// 凡位于 iCloud 散件库原图目录（`vault/files/`）内的文件，一概交由 `icloud` 按 30 天 + 收藏永久规则管理，
+/// 本机容量淘汰绝不越界删除云盘原图。
+fn is_local_deletable_image(path: &str) -> bool {
+    !crate::core::icloud::is_vault_file_path(std::path::Path::new(path))
+}
+
+/// 检查数据库里是否存在指向 `~/.halo/data/files/` 但磁盘文件已缺失的图片行。
+impl HistoryService {
+    pub fn has_missing_local_images(&self) -> bool {
+        let local_dir = crate::storage::files_dir();
+        let conn = self.db.lock_ok();
+        for path in all_image_paths(&conn) {
+            let p = std::path::Path::new(&path);
+            if p.starts_with(&local_dir) && !p.is_file() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 删除不再被任何图片记录引用的本机文件（内容寻址后同一文件可被多行共享）。
+/// 绝不越界删除 iCloud 云盘 `vault/files/` 里的原图。
 pub(super) fn prune_image_files(conn: &rusqlite::Connection, candidates: &[String]) {
     for path in candidates {
+        if !is_local_deletable_image(path) {
+            continue;
+        }
         let referenced: bool = conn
             .query_row(
                 "SELECT EXISTS(

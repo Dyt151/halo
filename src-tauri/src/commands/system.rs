@@ -23,19 +23,24 @@ const PICK_TIMEOUT: Duration = Duration::from_secs(600);
 #[tauri::command]
 pub fn undo(state: State<'_, AppState>) -> CommandResult<Option<ClipItem>> {
     let restored = state.history.undo()?;
-    if restored.is_some() {
+    if let Some(ref item) = restored {
         let _ = state.app.emit(crate::events::HISTORY_DELETED, ());
+        state.sync_recent_media_bridge();
+        crate::core::icloud::write_clip_piece(item.clone());
     }
     Ok(restored)
 }
 
 #[tauri::command]
 pub fn redo(state: State<'_, AppState>) -> CommandResult<Option<i64>> {
-    let removed = state.history.redo()?;
-    if removed.is_some() {
-        let _ = state.app.emit(crate::events::HISTORY_DELETED, ());
+    let removed = state.history.redo_with_hash()?;
+    if let Some((id, hash)) = removed {
+        let _ = state.app.emit(crate::events::HISTORY_DELETED, id);
+        state.sync_recent_media_bridge();
+        crate::core::icloud::delete_clip_piece(hash);
+        return Ok(Some(id));
     }
-    Ok(removed)
+    Ok(None)
 }
 
 /// 全部分组标签（不受当前筛选影响，修正「标签栏自我收窄」）。
@@ -56,8 +61,8 @@ pub fn reduce_transparency() -> bool {
 /// 保证不用键盘也能退出。
 #[tauri::command]
 pub fn quit_app(app: tauri::AppHandle) {
-    // 先把面板收起来，再退进程：否则窗口与进程消失的时序不一致，
-    // 屏幕上会闪一两帧空底。
+    // 先把面板与原生浮层/监听收起来，再退进程：避免退出的瞬间屏幕上残留空底或浮层。
+    crate::core::snap::stop();
     crate::window::hide_panel_window(&app);
     app.exit(0);
 }
@@ -193,20 +198,20 @@ pub fn login_item_status() -> LoginItemStatus {
 /// 注册/取消注册登录项。返回注册后的最新状态。
 #[tauri::command]
 pub fn set_login_item(state: State<'_, AppState>, enabled: bool) -> CommandResult<LoginItemStatus> {
+    apply_login_item(&state, enabled)
+}
+
+pub fn apply_login_item(state: &AppState, enabled: bool) -> CommandResult<LoginItemStatus> {
     #[cfg(target_os = "macos")]
     {
         macos::sm_set(enabled)?;
-        // 配置只是镜像，真实状态以系统为准（下次启动时会用系统值回写 UI）。
-        //
-        // 镜像写失败不能让它静默消失：系统登录项已经生效，配置却没跟上时，
-        // 界面下次读到的还是旧值。这里记日志而不是直接返回错误——
-        // 用户的操作（开/关开机启动）本身已经成功了，报错会让人以为没生效。
         if let Err(e) = state
             .config
             .patch(serde_json::json!({ "launch_at_login": enabled }))
         {
             tracing::warn!("写回 launch_at_login 镜像失败: {e}");
         }
+        crate::commands::write_settings_bridge(state);
         Ok(login_item_status())
     }
     #[cfg(not(target_os = "macos"))]
@@ -307,4 +312,32 @@ pub fn app_info(app: tauri::AppHandle) -> AppInfo {
 #[tauri::command]
 pub fn hide_panel(app: tauri::AppHandle) {
     crate::window::hide_panel_window(&app);
+}
+
+/// 在 Finder 中定位文件或打开目录（备份 / 数据目录入口用）。
+#[tauri::command]
+pub fn reveal_path(path: String) -> CommandResult<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new(9106, "路径不能为空"));
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.exists() {
+        return Err(AppError::with_details(9107, "路径不存在", trimmed.to_string()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if p.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(p);
+        cmd.status()
+            .map_err(|e| AppError::with_details(9108, "无法在 Finder 中打开", e.to_string()))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = p;
+    }
+    Ok(())
 }

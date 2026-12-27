@@ -409,16 +409,14 @@ fn fts_search_chinese_full_token() {
     assert_eq!(r.len(), 1, "完整中文词组应可命中");
 }
 
-// 记录当前已知局限：FTS5 使用 unicode61 分词器，连续中文被视为单个 token，
-// 子串搜索（如「你好」无法命中「你好世界」）不生效。若需中文分词需引入
-// 专用 tokenizer（如 simple/trigram 或外部分词库）。属 IMPLEMENTATION.md
-// 未明确列出的搜索体验局限，供团队决策。
 #[test]
-fn fts_search_chinese_substring_is_not_matched() {
+fn fts_search_chinese_substring_matches() {
     let svc = svc(100, MB);
-    svc.insert(item("你好世界")).unwrap();
+    svc.insert(item("你好世界，今天晚上去体育场跑五公里")).unwrap();
+    svc.insert(item("另一条不相关记录")).unwrap();
 
-    let r = svc
+    // 2 字短词走 LIKE 兜底
+    let r2 = svc
         .query(HistoryQuery {
             keyword: Some("你好".to_string()),
             content_type: None,
@@ -429,7 +427,35 @@ fn fts_search_chinese_substring_is_not_matched() {
             offset: 0,
         })
         .unwrap();
-    assert_eq!(r.len(), 0, "unicode61 分词器下子串无法命中（已知局限）");
+    assert_eq!(r2.len(), 1, "2 字中文子串应可命中");
+
+    // 3 字及以上走 FTS5 trigram
+    let r3 = svc
+        .query(HistoryQuery {
+            keyword: Some("体育场".to_string()),
+            content_type: None,
+            pinned_only: false,
+            favorite_only: false,
+            tag: None,
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(r3.len(), 1, "3 字中文子串应可命中");
+
+    // 多词组合（trigram + 短词）
+    let mixed = svc
+        .query(HistoryQuery {
+            keyword: Some("体育场 公里".to_string()),
+            content_type: None,
+            pinned_only: false,
+            favorite_only: false,
+            tag: None,
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(mixed.len(), 1, "混合多词中文子串应可命中");
 }
 
 #[test]
@@ -639,6 +665,37 @@ fn clear_removes_all_image_files() {
     svc.insert_with_time(image_item(&p, 2, 3, 1_000), 1_000).unwrap();
     svc.clear().unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn undo_and_redo_preserve_image_ocr_and_return_hash() {
+    let svc = svc(100, 100 * MB);
+    let path = temp_png();
+    let p = path.to_string_lossy().into_owned();
+    let img = image_item(&p, 200, 120, 1_000);
+    let expected_hash = img.hash.clone();
+    let id = svc.insert_with_time(img, 1_000).unwrap();
+    svc.update_image_ocr_text(id, "关键发票号 INV-2026-9988").unwrap();
+
+    svc.delete(id).unwrap();
+    let restored = svc.undo().unwrap().expect("undo should restore item");
+    assert_eq!(restored.preview, "关键发票号 INV-2026-9988");
+    assert_eq!(
+        svc.get_search_text(restored.id).unwrap().as_deref(),
+        Some("关键发票号 INV-2026-9988")
+    );
+
+    let (redone_id, redone_hash) = svc.redo_with_hash().unwrap().expect("redo should delete item");
+    assert_eq!(redone_id, restored.id);
+    assert_eq!(redone_hash, expected_hash);
+    assert!(svc.get(redone_id).is_err());
+
+    let restored_again = svc.undo().unwrap().expect("second undo should still keep OCR");
+    assert_eq!(
+        svc.get_search_text(restored_again.id).unwrap().as_deref(),
+        Some("关键发票号 INV-2026-9988")
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 /// 直接往库里塞一条旧版本遗留的坏行（`insert` 只会写合法 JSON）。

@@ -45,6 +45,8 @@ pub enum HotkeyAction {
     StackPaste,
     /// 弹出语音指令条。
     VoiceCmd,
+    /// 启动原生截图标注。
+    Screenshot,
 }
 
 /// 将按下的快捷键解析为对应动作；无法匹配时返回 `None`。
@@ -58,6 +60,9 @@ pub fn resolve_action(config: &Config, shortcut: &Shortcut) -> Option<HotkeyActi
     }
     if parse_eq(&hotkeys.voice_cmd, shortcut) {
         return Some(HotkeyAction::VoiceCmd);
+    }
+    if !hotkeys.screenshot.trim().is_empty() && parse_eq(&hotkeys.screenshot, shortcut) {
+        return Some(HotkeyAction::Screenshot);
     }
     None
 }
@@ -120,6 +125,7 @@ impl HotkeyManager {
             ("toggle", config.hotkeys.toggle.as_str()),
             ("stack_paste", config.hotkeys.stack_paste.as_str()),
             ("voice_cmd", config.hotkeys.voice_cmd.as_str()),
+            ("screenshot", config.hotkeys.screenshot.as_str()),
         ] {
             let accelerator = accelerator.trim();
             if accelerator.is_empty() {

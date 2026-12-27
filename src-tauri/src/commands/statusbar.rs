@@ -157,114 +157,6 @@ pub async fn statusbar_wifi_page() -> statusbar::WifiScan {
         .unwrap_or_else(|_| statusbar::WifiScan::unavailable())
 }
 
-/// VPN / 代理二级页读数：读 FlClash 配置、探测控制口、回读系统代理三项。
-///
-/// 全是子进程和 TCP 握手，几十到几百毫秒，只能在 worker 线程跑；和 Wi-Fi 扫描
-/// 一样「打开页面读一次、点刷新再读一次」，不进两秒一轮的网速轮询。
-#[tauri::command]
-pub async fn statusbar_proxy_page() -> statusbar::ProxyPage {
-    let page = tauri::async_runtime::spawn_blocking(statusbar::proxy_page)
-        .await
-        .unwrap_or_else(|_| statusbar::ProxyPage::unavailable());
-    // 一行读数日志：远程走查不用截图也能确认页面拿到的是哪一档降级。
-    tracing::info!(
-        source = page.source.as_str(),
-        core_running = page.core_running,
-        takeover = page.takeover,
-        takeover_alive = page.takeover_alive,
-        groups = page.groups.len(),
-        "代理页读数"
-    );
-    page
-}
-
-/// 代理页可见时的网速轮询：一次控制口请求，或一次 `netstat` 计数差分。
-#[tauri::command]
-pub async fn statusbar_proxy_speed() -> statusbar::ProxySpeed {
-    tauri::async_runtime::spawn_blocking(statusbar::proxy_speed)
-        .await
-        .unwrap_or_else(|_| statusbar::ProxySpeed::unavailable())
-}
-
-/// 流量接管开关：改的是 macOS 系统代理三项，不是路由也不是 DNS。
-///
-/// 返回 `ProxyOutcome` 而不是 `CommandResult`：失败原因（端口没人监听、回读不
-/// 一致已回滚）要显示在页面上，而不是弹一个通用错误。
-#[tauri::command]
-pub async fn statusbar_proxy_set_takeover(enabled: bool) -> statusbar::ProxyOutcome {
-    let outcome = tauri::async_runtime::spawn_blocking(move || statusbar::proxy_set_takeover(enabled))
-        .await
-        .unwrap_or_else(|_| statusbar::ProxyOutcome::failed("读数线程没能完成这次操作"));
-    statusbar::tray::request_refresh();
-    outcome
-}
-
-/// 模式三档：`rule` / `global` / `direct`，走 Clash REST 的 `PATCH /configs`。
-#[tauri::command]
-pub async fn statusbar_proxy_set_mode(mode: String) -> statusbar::ProxyOutcome {
-    tauri::async_runtime::spawn_blocking(move || statusbar::proxy_set_mode(&mode))
-        .await
-        .unwrap_or_else(|_| statusbar::ProxyOutcome::failed("读数线程没能完成这次操作"))
-}
-
-/// 选择一个组里的具体节点（`PUT /proxies/<组>`）。
-#[tauri::command]
-pub async fn statusbar_proxy_select_node(group: String, node: String) -> statusbar::ProxyOutcome {
-    tauri::async_runtime::spawn_blocking(move || statusbar::proxy_select_node(&group, &node))
-        .await
-        .unwrap_or_else(|_| statusbar::ProxyOutcome::failed("读数线程没能完成这次操作"))
-}
-
-/// 测一个组里全部节点的延迟：分批并发，最坏十几秒，前端在此期间显示转圈。
-#[tauri::command]
-pub async fn statusbar_proxy_latency(group: String) -> Vec<statusbar::ProxyNode> {
-    tauri::async_runtime::spawn_blocking(move || statusbar::proxy_latency(&group))
-        .await
-        .unwrap_or_default()
-}
-
-/// 把 FlClash 带到前台（核心没启动、或要改订阅时由用户自己操作）。
-#[tauri::command]
-pub async fn statusbar_proxy_open_app() -> statusbar::ProxyOutcome {
-    tauri::async_runtime::spawn_blocking(statusbar::proxy_open_app)
-        .await
-        .unwrap_or_else(|_| statusbar::ProxyOutcome::failed("没能打开 FlClash"))
-}
-
-/// 自动换节点卡片读数：配置 + 后端 + 当前节点 + 最近测速/切换 + 日志。
-#[tauri::command]
-pub async fn statusbar_autoswitch_state() -> statusbar::AutoSwitchState {
-    tauri::async_runtime::spawn_blocking(statusbar::autoswitch_state)
-        .await
-        .unwrap_or_else(|_| statusbar::AutoSwitchState::unavailable())
-}
-
-/// 保存自动换节点配置（开关、阈值、巡检间隔、每日上限、组名）。
-#[tauri::command]
-pub async fn statusbar_autoswitch_set_config(
-    config: statusbar::AutoSwitchConfig,
-) -> statusbar::ProxyOutcome {
-    tauri::async_runtime::spawn_blocking(move || statusbar::autoswitch_set_config(config))
-        .await
-        .unwrap_or_else(|_| statusbar::ProxyOutcome::failed("保存线程没能完成这次操作"))
-}
-
-/// 路由器 OpenClash 的 API 密钥存进钥匙串（不落明文配置）。
-#[tauri::command]
-pub async fn statusbar_autoswitch_set_router_secret(secret: String) -> statusbar::ProxyOutcome {
-    tauri::async_runtime::spawn_blocking(move || statusbar::autoswitch_set_router_secret(secret))
-        .await
-        .unwrap_or_else(|_| statusbar::ProxyOutcome::failed("保存线程没能完成这次操作"))
-}
-
-/// 立即跑一轮巡检测速（不等 30 秒周期），返回最新读数。
-#[tauri::command]
-pub async fn statusbar_autoswitch_check_now() -> statusbar::AutoSwitchState {
-    tauri::async_runtime::spawn_blocking(statusbar::autoswitch_check_now)
-        .await
-        .unwrap_or_else(|_| statusbar::AutoSwitchState::unavailable())
-}
-
 /// 「立即充满电」读数：PowerUI 私有框架，几毫秒，面板可见时轮询。
 #[tauri::command]
 pub async fn statusbar_charge_to_full_state() -> statusbar::ChargeToFullState {
@@ -437,4 +329,61 @@ pub fn statusbar_open_settings(app: AppHandle) {
 #[tauri::command]
 pub fn statusbar_resize(app: AppHandle, height: f64) {
     window::resize_tray_panel(&app, height);
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KeepAwakeStatus {
+    pub active: bool,
+    pub remaining_secs: Option<u64>,
+    pub preset_minutes: i32,
+}
+
+/// 读取当前防休眠状态。
+#[tauri::command]
+pub fn statusbar_keep_awake_state() -> KeepAwakeStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let s = crate::core::statusbar::keep_awake_state();
+        KeepAwakeStatus {
+            active: s.active,
+            remaining_secs: s.remaining_secs,
+            preset_minutes: s.preset_minutes,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        KeepAwakeStatus {
+            active: false,
+            remaining_secs: None,
+            preset_minutes: 0,
+        }
+    }
+}
+
+/// 设置防休眠时长（0=关，30/60=分钟，-1=一直）。
+#[tauri::command]
+pub fn statusbar_set_keep_awake(
+    state: tauri::State<'_, crate::state::AppState>,
+    minutes: i32,
+) -> CommandResult<KeepAwakeStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        let s = crate::core::statusbar::set_keep_awake(minutes)
+            .map_err(|msg| AppError::new(9010, msg))?;
+        crate::commands::write_settings_bridge(&state);
+        Ok(KeepAwakeStatus {
+            active: s.active,
+            remaining_secs: s.remaining_secs,
+            preset_minutes: s.preset_minutes,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, minutes);
+        Ok(KeepAwakeStatus {
+            active: false,
+            remaining_secs: None,
+            preset_minutes: 0,
+        })
+    }
 }

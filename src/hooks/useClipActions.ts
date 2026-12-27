@@ -17,6 +17,7 @@ import type { ContextMenuState, ModuleAction } from "../components/ClipContextMe
 
 export function useClipActions() {
   const paste = useClipStore((s) => s.paste);
+  const pastePlain = useClipStore((s) => s.pastePlain);
   const copy = useClipStore((s) => s.copy);
   const remove = useClipStore((s) => s.remove);
   const togglePin = useClipStore((s) => s.togglePin);
@@ -71,7 +72,77 @@ export function useClipActions() {
     },
     handlers: {
       onPaste: (clip: ClipItemType) => void paste(clip.id),
+      onPastePlain: (clip: ClipItemType) => void pastePlain(clip.id),
       onCopy: (clip: ClipItemType) => void copy(clip.id),
+      onCopyOcr: async (clip: ClipItemType): Promise<boolean> => {
+        try {
+          const text = await api.copyClipOcr(clip.id);
+          if (!text) {
+            toast("图片中未识别到文字", { tone: "info" });
+            return false;
+          }
+          toast("已复制图中文字", { tone: "success" });
+          return true;
+        } catch (e) {
+          setError(errorMessage(e, "识别文字失败"));
+          toastError(e, "识别文字失败");
+          return false;
+        }
+      },
+      onPinToScreen: async (clip: ClipItemType): Promise<boolean> => {
+        try {
+          await api.pinImageToScreen(clip.id);
+          return true;
+        } catch (e) {
+          setError(errorMessage(e, "贴图到屏幕失败"));
+          toastError(e, "贴图到屏幕失败");
+          return false;
+        }
+      },
+      onTranslate: async (clip: ClipItemType): Promise<boolean> => {
+        try {
+          const ok = await api.translateClip(clip.id);
+          if (!ok) {
+            toast("未识别到可翻译文字", { tone: "info" });
+            return false;
+          }
+          return true;
+        } catch (e) {
+          setError(errorMessage(e, "调用苹果翻译失败"));
+          toastError(e, "调用苹果翻译失败");
+          return false;
+        }
+      },
+      onAskAi: async (clip: ClipItemType): Promise<boolean> => {
+        try {
+          await api.askAiClip(clip.id);
+          return true;
+        } catch (e) {
+          setError(errorMessage(e, "调用 Gemini 失败"));
+          toastError(e, "调用 Gemini 失败");
+          return false;
+        }
+      },
+      onAirDrop: async (clip: ClipItemType): Promise<boolean> => {
+        try {
+          await api.airDropClip(clip.id);
+          return true;
+        } catch (e) {
+          setError(errorMessage(e, "隔空投送失败"));
+          toastError(e, "隔空投送失败");
+          return false;
+        }
+      },
+      onShareToAlbum: async (clip: ClipItemType): Promise<boolean> => {
+        try {
+          await api.shareClipToAlbum(clip.id);
+          return true;
+        } catch (e) {
+          setError(errorMessage(e, "发送到共享相簿失败"));
+          toastError(e, "发送到共享相簿失败");
+          return false;
+        }
+      },
       onDelete: async (clip: ClipItemType) => {
         // 删除是破坏性操作：确认键必须红色（评审 U2）。
         if (confirmOnDelete && !(await confirm("确定删除这条记录？", { danger: true }))) return;

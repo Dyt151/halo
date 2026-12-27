@@ -101,9 +101,14 @@ impl AppState {
 
         match self.history.insert(item.clone()) {
             Ok(id) => {
-                let mut saved = item;
-                saved.id = id;
-                saved.preview = saved.content.preview(200);
+                // 从库里回读真实记录：带上真实 `created_at` / `last_used_at` 以及重复复制保留下来的 `pinned` / `favorite` / `tag`，
+                // 避免前端收到 `created_at = 0`（导致时间显示异常与 `mergeLateArrivals` 失效）或收藏/标签瞬时消失。
+                let saved = self.history.get(id).unwrap_or_else(|_| {
+                    let mut fallback = item;
+                    fallback.id = id;
+                    fallback.preview = fallback.content.preview(200);
+                    fallback
+                });
                 let payload = serde_json::to_value(&saved).unwrap_or(Value::Null);
 
                 // 复制入库成功时按配置播放提示音。
@@ -111,11 +116,24 @@ impl AppState {
                     crate::core::sound::play_system_sound();
                 }
 
+                // 图片 Vision OCR 改为按需触发（点「提字 / 翻译 / 识别文字」时现跑并回写缓存），
+                // 避免每截/复制一张图就常驻 ~120MB 苹果神经网络模型权重，全天保持超低内存。
+
                 // 通知前端（clipboard://changed）与进程内总线（history://created）。
                 let _ = self.app.emit(crate::events::CLIPBOARD_CHANGED, &saved);
                 self.bus.publish(crate::events::HISTORY_CREATED, payload.clone());
                 // 广播给运行中的模块。
                 self.modules.broadcast(crate::events::CLIPBOARD_CHANGED, payload);
+
+                // 图片/文件入库后同步更新 `~/.halo/recent-media.json`，
+                // 让刘海「最近剪贴」直接引用原文件（零重复落盘、零双倍存储）。
+                if matches!(saved.content_type, ContentType::Image | ContentType::Files) {
+                    self.sync_recent_media_bridge();
+                }
+
+                // 立即异步写为不可变 iCloud 散件（含密码/密钥，按 30 天滚动 + 收藏永久保留）并防抖刷新 iPhone 视图。
+                crate::core::icloud::write_clip_piece(saved.clone());
+
                 Some(saved)
             }
             Err(e) => {
@@ -125,9 +143,125 @@ impl AppState {
         }
     }
 
+    /// 同步最近 10 条剪贴板图片/文件索引到 `~/.halo/recent-media.json`，
+    /// 供刘海「最近剪贴」直接拖出/贴屏/提字/投送，零拷贝、不占额外磁盘空间。
+    pub fn sync_recent_media_bridge(&self) {
+        let history = self.history.clone();
+        std::thread::spawn(move || {
+            let mut items = history
+                .query(crate::core::clipboard::types::HistoryQuery {
+                    content_type: Some(ContentType::Image),
+                    limit: 12,
+                    ..Default::default()
+                })
+                .unwrap_or_default();
+            if let Ok(files) = history.query(crate::core::clipboard::types::HistoryQuery {
+                content_type: Some(ContentType::Files),
+                limit: 12,
+                ..Default::default()
+            }) {
+                items.extend(files);
+            }
+            items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+
+            let mut entries: Vec<serde_json::Value> = Vec::with_capacity(10);
+            let mut seen = std::collections::HashSet::<String>::new();
+
+            for item in items {
+                if entries.len() >= 10 {
+                    break;
+                }
+                match item.content {
+                    ClipContent::Image {
+                        path,
+                        width,
+                        height,
+                    } => {
+                        if path.is_empty() || !seen.insert(path.clone()) {
+                            continue;
+                        }
+                        if !std::path::Path::new(&path).exists() {
+                            continue;
+                        }
+                        let src = item
+                            .source_app
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("截图");
+                        let name = if width > 0 && height > 0 {
+                            format!("{src} {width}×{height}")
+                        } else {
+                            src.to_string()
+                        };
+                        entries.push(serde_json::json!({
+                            "id": format!("clip-{}", item.id),
+                            "clip_id": item.id,
+                            "kind": "image",
+                            "name": name,
+                            "path": path,
+                            "width": width,
+                            "height": height,
+                            "added_at": item.created_at,
+                        }));
+                    }
+                    ClipContent::Files(paths) => {
+                        for p in paths {
+                            if entries.len() >= 10 {
+                                break;
+                            }
+                            if p.is_empty() || !seen.insert(p.clone()) {
+                                continue;
+                            }
+                            let path_ref = std::path::Path::new(&p);
+                            if !path_ref.exists() {
+                                continue;
+                            }
+                            let name = path_ref
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("文件")
+                                .to_string();
+                            entries.push(serde_json::json!({
+                                "id": format!("clip-{}-{}", item.id, entries.len()),
+                                "clip_id": item.id,
+                                "kind": "file",
+                                "name": name,
+                                "path": p,
+                                "width": 0,
+                                "height": 0,
+                                "added_at": item.created_at,
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let Some(home) = dirs::home_dir() else {
+                return;
+            };
+            let dir = home.join(".halo");
+            let _ = std::fs::create_dir_all(&dir);
+            let tmp = dir.join("recent-media.json.tmp");
+            let dst = dir.join("recent-media.json");
+            if let Ok(bytes) = serde_json::to_vec(&entries) {
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &dst);
+                }
+            }
+        });
+    }
+
     /// 回贴并执行「粘贴后动作」：成功时按配置播放提示音、自动隐藏主窗口。
     pub fn paste_and_finish(&self, id: i64) -> CommandResult<PasteOutcome> {
         let outcome = self.paste.paste(id)?;
+        self.after_paste(&outcome);
+        Ok(outcome)
+    }
+
+    /// 强制以纯文本回贴并执行「粘贴后动作」。
+    pub fn paste_plain_and_finish(&self, id: i64) -> CommandResult<PasteOutcome> {
+        let outcome = self.paste.paste_plain(id)?;
         self.after_paste(&outcome);
         Ok(outcome)
     }

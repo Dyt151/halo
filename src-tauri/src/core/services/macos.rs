@@ -9,16 +9,21 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{notify, resolve_target_directory, terminal_cd_script, unique_file_path, ServiceAction};
-
-/// 系统自带文本编辑器：txt / md 用它打开。
-const TEXT_EDIT_APP: &str = "TextEdit";
+use super::{
+    format_paths_for_copy, notify, resolve_target_directory, terminal_cd_script, unique_file_path,
+    ServiceAction,
+};
 
 /// 执行一次右键 / 扩展动作。
 ///
 /// `selected` 是 Finder 选中项（可能为空，例如桌面空白处右键）；
 /// `container` 是 Finder 当前目录，仅在 `selected` 为空时使用。
 pub(super) fn run_action(action: ServiceAction, selected: &[PathBuf], container: Option<&Path>) {
+    if action == ServiceAction::CopyPath {
+        copy_paths_to_clipboard(selected, container);
+        return;
+    }
+
     let directory = resolve_target_directory(selected)
         .or_else(|| container.filter(|path| path.is_dir()).map(Path::to_path_buf));
 
@@ -38,21 +43,57 @@ pub(super) fn run_action(action: ServiceAction, selected: &[PathBuf], container:
         ServiceAction::NewTextFile | ServiceAction::NewMarkdownFile => {
             create_and_open(action, &directory)
         }
+        ServiceAction::CopyPath => unreachable!(),
         ServiceAction::OpenInTerminal => open_directory_in_terminal(&directory),
     }
 }
 
-/// 在目标目录创建文件并用 TextEdit 打开。
+/// 把选中文件/文件夹（或当前目录）的完整路径写入系统剪贴板。
+fn copy_paths_to_clipboard(selected: &[PathBuf], container: Option<&Path>) {
+    let Some(text) = format_paths_for_copy(selected, container) else {
+        tracing::warn!("动作「复制路径」：没有可用的路径");
+        notify("Halo", "未能识别要复制的路径");
+        return;
+    };
+    let count = selected.len().max(1);
+    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.clone())) {
+        Ok(()) => {
+            tracing::info!(count, path = %text, "已复制 Finder 路径到剪贴板");
+            let summary = if count > 1 {
+                format!("已复制 {count} 个路径")
+            } else {
+                format!("已复制路径：{text}")
+            };
+            notify("Halo", &summary);
+        }
+        Err(err) => {
+            tracing::error!("写入剪贴板失败: {err}");
+            notify("Halo", &format!("复制路径失败：{err}"));
+        }
+    }
+}
+
+/// 在目标目录创建文件并在访达中定位选中（不再强行弹 TextEdit 抢焦点）。
 fn create_and_open(action: ServiceAction, directory: &Path) {
     match create_document(action, directory) {
         Ok(path) => {
             tracing::info!("已创建 {}", path.display());
-            open_with_app(&path, TEXT_EDIT_APP);
+            reveal_in_finder(&path);
         }
         Err(err) => {
             tracing::error!("创建文件失败: {err}");
             notify("Halo", &format!("创建文件失败：{err}"));
         }
+    }
+}
+
+fn reveal_in_finder(path: &Path) {
+    match Command::new("open").arg("-R").arg(path).status() {
+        Ok(status) if status.success() => {
+            tracing::debug!("已在访达定位 {}", path.display());
+        }
+        Ok(status) => tracing::warn!("`open -R` 退出码 {:?}", status.code()),
+        Err(err) => tracing::error!("执行 `open -R` 失败: {err}"),
     }
 }
 
@@ -91,25 +132,42 @@ fn create_document(action: ServiceAction, directory: &Path) -> io::Result<PathBu
     ))
 }
 
-fn open_with_app(path: &Path, app: &str) {
-    match Command::new("open").arg("-a").arg(app).arg(path).status() {
-        Ok(status) if status.success() => {
-            tracing::debug!("已用 {app} 打开 {}", path.display());
-        }
-        Ok(status) => tracing::warn!("`open -a {app}` 退出码 {:?}", status.code()),
-        Err(err) => tracing::error!("执行 `open -a {app}` 失败: {err}"),
-    }
-}
-
-/// 在 Terminal 中 cd 到目标目录（AppleScript）。
+/// 在 Terminal 中打开目标目录。
+///
+/// 优先直接走 `open -a Terminal <dir>`：由 LaunchServices 交给 Terminal 原生打开，
+/// 不需要 AppleScript「自动化」TCC 权限，后台唤醒也不会被静默拦截。
+/// 仅在 `open` 返回失败时回退到 AppleScript。
 fn open_directory_in_terminal(directory: &Path) {
+    match Command::new("open").arg("-a").arg("Terminal").arg(directory).status() {
+        Ok(status) if status.success() => {
+            tracing::info!("已通过 open -a Terminal 进入 {}", directory.display());
+            return;
+        }
+        Ok(status) => {
+            tracing::warn!(
+                code = ?status.code(),
+                dir = %directory.display(),
+                "`open -a Terminal` 失败，回退 AppleScript"
+            );
+        }
+        Err(err) => {
+            tracing::warn!("执行 `open -a Terminal` 失败: {err}，回退 AppleScript");
+        }
+    }
+
     let script = terminal_cd_script(directory);
     match Command::new("osascript").arg("-e").arg(&script).status() {
         Ok(status) if status.success() => {
-            tracing::debug!("已在新 Terminal 窗口进入 {}", directory.display());
+            tracing::info!("已通过 AppleScript 在 Terminal 进入 {}", directory.display());
         }
-        Ok(status) => tracing::warn!("osascript 退出码 {:?}", status.code()),
-        Err(err) => tracing::error!("执行 osascript 失败: {err}"),
+        Ok(status) => {
+            tracing::warn!("osascript 退出码 {:?}", status.code());
+            notify("Halo", "无法打开终端，请检查系统设置中的自动化权限");
+        }
+        Err(err) => {
+            tracing::error!("执行 osascript 失败: {err}");
+            notify("Halo", &format!("打开终端失败：{err}"));
+        }
     }
 }
 

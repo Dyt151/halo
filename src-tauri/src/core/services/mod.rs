@@ -24,7 +24,7 @@ const UNTITLED_BASE: &str = "未命名";
 /// Finder 扩展的 bundle id，与 `finder-extension/Info.plist` 保持一致。
 pub const EXTENSION_BUNDLE_ID: &str = "com.halo.desktop.FinderExtension";
 
-/// Halo 在 Finder 右键菜单里的 3 个动作。
+/// Halo 在 Finder 右键菜单里的 4 个动作。
 ///
 /// `message()` 是扩展写入请求 JSON 的稳定协议值，不能随意改动。
 ///
@@ -38,15 +38,18 @@ pub enum ServiceAction {
     NewTextFile,
     /// 新建空 Markdown 文件（TextEdit 打开）。
     NewMarkdownFile,
+    /// 复制选中文件/文件夹（或当前目录）的完整 POSIX 路径。
+    CopyPath,
     /// 在 Terminal 中进入目标目录。
     OpenInTerminal,
 }
 
 impl ServiceAction {
     /// 全部动作（顺序与扩展菜单一致）。
-    pub const ALL: [ServiceAction; 3] = [
+    pub const ALL: [ServiceAction; 4] = [
         ServiceAction::NewTextFile,
         ServiceAction::NewMarkdownFile,
+        ServiceAction::CopyPath,
         ServiceAction::OpenInTerminal,
     ];
 
@@ -55,6 +58,7 @@ impl ServiceAction {
         match self {
             ServiceAction::NewTextFile => "newTextFile",
             ServiceAction::NewMarkdownFile => "newMarkdownFile",
+            ServiceAction::CopyPath => "copyPath",
             ServiceAction::OpenInTerminal => "openInTerminal",
         }
     }
@@ -64,6 +68,7 @@ impl ServiceAction {
         match self {
             ServiceAction::NewTextFile => "新建文本文件",
             ServiceAction::NewMarkdownFile => "新建 Markdown 文件",
+            ServiceAction::CopyPath => "复制路径",
             ServiceAction::OpenInTerminal => "在终端中打开",
         }
     }
@@ -155,6 +160,18 @@ pub fn start_extension_bridge(app: &tauri::AppHandle) {
     }
 }
 
+/// 处理来自 Finder 扩展 / 系统设置面板的 `halo-finder://` URL 回调。
+pub fn handle_url(app: &tauri::AppHandle, raw_url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        bridge::handle_url(app, raw_url);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, raw_url);
+    }
+}
+
 /// 把动作直接落到指定目录（桌面空白处右键等「没有选中项」的入口）。
 pub fn run_container_action(action: ServiceAction, container: &Path) {
     #[cfg(target_os = "macos")]
@@ -165,6 +182,19 @@ pub fn run_container_action(action: ServiceAction, container: &Path) {
     {
         let _ = (action, container);
     }
+}
+
+/// 拼接要复制的路径文本：有选中项时逐行拼出完整路径，空白处右键时取当前目录。
+pub fn format_paths_for_copy(selected: &[PathBuf], container: Option<&Path>) -> Option<String> {
+    if !selected.is_empty() {
+        let joined = selected
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(joined);
+    }
+    container.map(|dir| dir.to_string_lossy().into_owned())
 }
 
 /// 从 Finder 选中项解析目标目录。
@@ -362,7 +392,7 @@ mod tests {
     #[test]
     fn action_protocol_matches_extension_strings() {
         // 这些字符串同时出现在 Swift 的 Action enum 里，改动必须两边同步。
-        let expected = ["newTextFile", "newMarkdownFile", "openInTerminal"];
+        let expected = ["newTextFile", "newMarkdownFile", "copyPath", "openInTerminal"];
         let actual: Vec<&str> = ServiceAction::ALL
             .iter()
             .map(ServiceAction::message)
@@ -376,9 +406,29 @@ mod tests {
     }
 
     #[test]
+    fn format_paths_for_copy_handles_single_multi_and_container() {
+        let a = PathBuf::from("/Users/demo/Desktop/a.txt");
+        let b = PathBuf::from("/Users/demo/Desktop/中文 目录");
+        assert_eq!(
+            format_paths_for_copy(std::slice::from_ref(&a), Some(Path::new("/Users/demo/Desktop"))),
+            Some("/Users/demo/Desktop/a.txt".to_string())
+        );
+        assert_eq!(
+            format_paths_for_copy(&[a, b], None),
+            Some("/Users/demo/Desktop/a.txt\n/Users/demo/Desktop/中文 目录".to_string())
+        );
+        assert_eq!(
+            format_paths_for_copy(&[], Some(Path::new("/Users/demo/Desktop"))),
+            Some("/Users/demo/Desktop".to_string())
+        );
+        assert_eq!(format_paths_for_copy(&[], None), None);
+    }
+
+    #[test]
     fn new_file_actions_map_to_extensions() {
         assert_eq!(ServiceAction::NewTextFile.file_extension(), Some("txt"));
         assert_eq!(ServiceAction::NewMarkdownFile.file_extension(), Some("md"));
+        assert_eq!(ServiceAction::CopyPath.file_extension(), None);
         assert_eq!(ServiceAction::OpenInTerminal.file_extension(), None);
     }
 

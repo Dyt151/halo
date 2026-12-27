@@ -85,3 +85,20 @@ fn build_query_with_tag() {
     assert!(sql.contains("c.tag = ?"), "sql = {sql}");
     assert_eq!(params.len(), 1, "tag 过滤应占 1 个参数位");
 }
+
+#[test]
+fn build_query_short_keyword_uses_like_fallback() {
+    let q = HistoryQuery {
+        keyword: Some("你好".to_string()),
+        content_type: None,
+        pinned_only: false,
+        favorite_only: false,
+        tag: None,
+        limit: 10,
+        offset: 0,
+    };
+    let (sql, params) = build_query(&q);
+    assert!(!sql.contains("clips_fts MATCH ?"), "2 字词不走 trigram FTS: {sql}");
+    assert!(sql.contains("LIKE ? ESCAPE"), "短词应走 LIKE 兜底: {sql}");
+    assert_eq!(params.len(), 2);
+}

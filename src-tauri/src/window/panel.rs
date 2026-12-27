@@ -7,9 +7,49 @@ use super::*;
 use super::float::apply_panel_layout;
 
 
+/// 按需懒创建剪贴板面板 WebView（冷启动零 WebKit 进程，大幅压低常驻内存）。
+fn ensure_panel_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("panel") {
+        return Some(existing);
+    }
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "panel",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Halo 面板")
+    .inner_size(900.0, 220.0)
+    .min_inner_size(320.0, 220.0)
+    .resizable(false)
+    .maximizable(false)
+    .fullscreen(false)
+    .decorations(false)
+    .transparent(true)
+    .background_color(tauri::window::Color(0, 0, 0, 0))
+    .shadow(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .accept_first_mouse(true)
+    .visible(false)
+    .visible_on_all_workspaces(true);
+    let panel = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!("懒创建剪贴板面板失败: {e}");
+            return None;
+        }
+    };
+    let theme = app.state::<crate::state::AppState>().config.get().theme;
+    apply_material(&panel, panel_material(), 16.0);
+    prepare_panel_host(&panel);
+    allow_over_fullscreen(&panel);
+    sync_theme_for_window(&panel, &theme);
+    Some(panel)
+}
+
 /// 显示剪贴板面板（`panel`）：按配置设置尺寸与位置。
 pub fn show_panel_window(app: &AppHandle) {
-    let Some(panel) = app.get_webview_window("panel") else {
+    let Some(panel) = ensure_panel_window(app) else {
         return;
     };
     let config = app.state::<crate::state::AppState>().config.get();
@@ -337,16 +377,15 @@ pub fn hide_panel_window(app: &AppHandle) {
     }
 }
 
-/// 唤起/收起剪贴板面板（快捷键 Control+C 等的入口）。
+/// 唤起/收起剪贴板面板（快捷键 Control+Option+C 等的入口）。
 pub fn toggle_panel_window(app: &AppHandle) {
-    let Some(panel) = app.get_webview_window("panel") else {
-        return;
-    };
-    if panel.is_visible().unwrap_or(false) {
-        hide_panel_window(app);
-    } else {
-        show_panel_window(app);
+    if let Some(panel) = app.get_webview_window("panel") {
+        if panel.is_visible().unwrap_or(false) {
+            hide_panel_window(app);
+            return;
+        }
     }
+    show_panel_window(app);
 }
 
 /// 面板失焦时隐藏（点击桌面/其他 App 即收起，与原生面板行为一致）。

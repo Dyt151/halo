@@ -149,13 +149,17 @@ impl HistoryService {
     /// 那条坏数据会永远卡在库里、又把列表查询拖下水。
     pub fn delete(&self, id: i64) -> CommandResult<()> {
         let item = self.get(id).ok();
-        let hash: String = {
+        let (hash, cached_search_text): (String, String) = {
             let conn = self.db.lock_ok();
-            conn.query_row("SELECT hash FROM clips WHERE id = ?1", [id], |r| r.get(0))
-                .optional()?
-                .ok_or_else(|| {
-                    AppError::with_details(2001, "该记录不存在，可能已被删除", format!("id={id}"))
-                })?
+            conn.query_row(
+                "SELECT hash, COALESCE(search_text, '') FROM clips WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                AppError::with_details(2001, "该记录不存在，可能已被删除", format!("id={id}"))
+            })?
         };
         {
             let conn = self.db.lock_ok();
@@ -164,20 +168,27 @@ impl HistoryService {
         }
         // 内容坏掉时没有可撤销的条目，但删除本身必须成功。
         if let Some(item) = item {
-            self.push_undo(item);
+            self.push_undo(UndoEntry {
+                item,
+                search_text: cached_search_text,
+            });
         }
         Ok(())
     }
 
     /// 撤销上一次删除；无可用撤销时返回 None。
     pub fn undo(&self) -> CommandResult<Option<ClipItem>> {
-        let item = self.undo.lock_ok().undo.pop();
-        let Some(item) = item else {
+        let entry = self.undo.lock_ok().undo.pop();
+        let Some(entry) = entry else {
             return Ok(None);
         };
-        let restored = self.restore_item(item)?;
+        let search_text = entry.search_text.clone();
+        let restored = self.restore_item(entry.item, &search_text)?;
         let mut stack = self.undo.lock_ok();
-        stack.redo.push(restored.clone());
+        stack.redo.push(UndoEntry {
+            item: restored.clone(),
+            search_text,
+        });
         if stack.redo.len() > UNDO_CAPACITY {
             stack.redo.remove(0);
         }
@@ -186,27 +197,33 @@ impl HistoryService {
 
     /// 重做上一次撤销（= 再删一次），返回被删除的 id；无可用重做时返回 None。
     pub fn redo(&self) -> CommandResult<Option<i64>> {
-        let item = self.undo.lock_ok().redo.pop();
-        let Some(item) = item else {
+        Ok(self.redo_with_hash()?.map(|(id, _)| id))
+    }
+
+    /// 重做上一次撤销并返回 `(id, hash)`，供命令层同步删除 iCloud 散件与刘海索引。
+    pub fn redo_with_hash(&self) -> CommandResult<Option<(i64, String)>> {
+        let entry = self.undo.lock_ok().redo.pop();
+        let Some(entry) = entry else {
             return Ok(None);
         };
-        let id = item.id;
+        let id = entry.item.id;
+        let hash = entry.item.hash.clone();
         {
             let conn = self.db.lock_ok();
             conn.execute("DELETE FROM clips WHERE id = ?1", [id])?;
-            record_tombstone(&conn, &item.hash, now_ms());
+            record_tombstone(&conn, &hash, now_ms());
         }
         let mut stack = self.undo.lock_ok();
-        stack.undo.push(item);
+        stack.undo.push(entry);
         if stack.undo.len() > UNDO_CAPACITY {
             stack.undo.remove(0);
         }
-        Ok(Some(id))
+        Ok(Some((id, hash)))
     }
 
-    fn push_undo(&self, item: ClipItem) {
+    fn push_undo(&self, entry: UndoEntry) {
         let mut stack = self.undo.lock_ok();
-        stack.undo.push(item);
+        stack.undo.push(entry);
         if stack.undo.len() > UNDO_CAPACITY {
             stack.undo.remove(0);
         }
@@ -214,9 +231,11 @@ impl HistoryService {
         stack.redo.clear();
     }
 
-    /// 把一条已删除的记录写回库（保留原 id / 收藏 / 标签等所有字段）。
-    fn restore_item(&self, mut item: ClipItem) -> CommandResult<ClipItem> {
-        item.preview = item.content.preview(200);
+    /// 把一条已删除的记录写回库（保留原 id / 收藏 / 标签 / 图片 OCR 摘要与全文索引）。
+    fn restore_item(&self, mut item: ClipItem, saved_search_text: &str) -> CommandResult<ClipItem> {
+        if item.preview.trim().is_empty() {
+            item.preview = item.content.preview(200);
+        }
         // 同内容又被复制过：直接复用现有行，避免出现两条相同 hash 的记录。
         {
             let conn = self.db.lock_ok();
@@ -231,7 +250,11 @@ impl HistoryService {
                 return Ok(ClipItem { id, ..item });
             }
         }
-        let search_text = item.content.search_text();
+        let search_text = if !saved_search_text.is_empty() {
+            saved_search_text.to_string()
+        } else {
+            item.content.search_text()
+        };
         let content_json = serde_json::to_string(&item.content)?;
         let content_type = item.content.content_type().as_str().to_string();
         let conn = self.db.lock_ok();
@@ -241,9 +264,12 @@ impl HistoryService {
             })
             .unwrap_or(false);
         if id_taken {
-            // 原 id 已被新内容占用（删后又存了好几条）：退化为普通插入拿新 id。
+            // 原 id 已被新内容占用（删后又存了好几条）：退化为普通插入拿新 id，并补回图片 OCR 索引。
             drop(conn);
             item.id = self.insert(item.clone())?;
+            if item.content_type == ContentType::Image && !search_text.trim().is_empty() {
+                let _ = self.update_image_ocr_text(item.id, &search_text);
+            }
             return Ok(item);
         }
         conn.execute(
@@ -289,9 +315,75 @@ impl HistoryService {
         )?;
         conn.execute("DELETE FROM clips", [])?;
         for path in paths {
-            let _ = std::fs::remove_file(path);
+            if !crate::core::icloud::is_vault_file_path(std::path::Path::new(&path)) {
+                let _ = std::fs::remove_file(path);
+            }
         }
         Ok(())
+    }
+
+    /// 把单条图片记录的路径更新为新的持久化路径（例如迁入 iCloud `vault/files/` 后消除本机双份存图），
+    /// 保留原有 `id`、`hash`、`created_at` 与置顶/收藏状态不变。
+    pub fn update_image_path(&self, id: i64, new_path: &str, width: u32, height: u32) -> CommandResult<bool> {
+        let content = ClipContent::Image {
+            path: new_path.to_string(),
+            width,
+            height,
+        };
+        let preview = content.preview(200);
+        let size_bytes = content.size_bytes() as i64;
+        let content_json = serde_json::to_string(&content)?;
+        let conn = self.db.lock_ok();
+        let updated = conn.execute(
+            "UPDATE clips SET content = ?1, preview = ?2, size_bytes = ?3 WHERE id = ?4 AND content_type = 'image'",
+            params![content_json, preview, size_bytes, id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// 清空本地索引表以准备从 iCloud 散件全量重建：
+    /// 不写删除墓碑、不删图片文件（与用户点击「清空全部」语义完全隔离）。
+    pub fn reset_index_for_rebuild(&self) -> CommandResult<()> {
+        let conn = self.db.lock_ok();
+        conn.execute("DELETE FROM clips", [])?;
+        conn.execute("DELETE FROM sync_tombstones", [])?;
+        let _ = conn.execute("INSERT INTO clips_fts(clips_fts) VALUES('rebuild')", []);
+        Ok(())
+    }
+
+    /// 按 hash 移除自然过期的本地索引行（不写删除墓碑，避免影响其它设备或未来重新复制同内容）。
+    pub fn delete_expired_by_hash(&self, hash: &str) -> CommandResult<bool> {
+        let conn = self.db.lock_ok();
+        let deleted = conn.execute("DELETE FROM clips WHERE hash = ?1", [hash])?;
+        Ok(deleted > 0)
+    }
+
+    /// 重建或大批写入后执行 WAL checkpoint，避免 `halo.db-wal` 长期滞留占用磁盘空间。
+    pub fn checkpoint_wal(&self) {
+        let conn = self.db.lock_ok();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// 同步另一台设备或散件库里的置顶/收藏/标签元数据到本地索引（按 hash 定位）。
+    pub fn sync_meta_by_hash(
+        &self,
+        hash: &str,
+        pinned: bool,
+        favorite: bool,
+        tag: Option<&str>,
+    ) -> CommandResult<bool> {
+        let conn = self.db.lock_ok();
+        let updated = conn.execute(
+            "UPDATE clips SET pinned = ?1, favorite = ?2, tag = ?3 WHERE hash = ?4",
+            params![pinned as i64, favorite as i64, tag, hash],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// 写入一条墓碑记录（从 iCloud 散件重建索引时恢复删除状态）。
+    pub fn record_tombstone_only(&self, hash: &str, deleted_at: i64) {
+        let conn = self.db.lock_ok();
+        record_tombstone(&conn, hash, deleted_at);
     }
 
     /// 应用远端墓碑：别的设备删了这条，本机也删。
@@ -376,6 +468,31 @@ impl HistoryService {
             "UPDATE clips SET last_used_at = ?1 WHERE id = ?2",
             params![now_ms(), id],
         )?;
+        Ok(())
+    }
+
+    /// 写回图片条目的 OCR 识别文本到 `search_text`（触发 `clips_au` 同步进 FTS5 索引）。
+    pub fn update_image_ocr_text(&self, id: i64, text: &str) -> CommandResult<()> {
+        let conn = self.db.lock_ok();
+        let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            conn.execute(
+                "UPDATE clips SET search_text = ?1 WHERE id = ?2 AND content_type = 'image'",
+                params![text, id],
+            )?;
+        } else {
+            let mut chars = compact.chars();
+            let head: String = chars.by_ref().take(60).collect();
+            let preview = if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            };
+            conn.execute(
+                "UPDATE clips SET search_text = ?1, preview = ?2 WHERE id = ?3 AND content_type = 'image'",
+                params![text, preview, id],
+            )?;
+        }
         Ok(())
     }
 }

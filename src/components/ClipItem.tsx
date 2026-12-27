@@ -151,7 +151,8 @@ function Preview({ clip, keyword }: { clip: ClipItemType; keyword: string }) {
     );
   }
 
-  const text = clip.content.kind === "text" ? clip.content.value : clip.preview;
+  const rawText = clip.content.kind === "text" ? clip.content.value : clip.preview;
+  const text = rawText.startsWith("halo-enc:v1:") ? clip.preview || "[已加密敏感内容]" : rawText;
   return (
     <p className="line-clamp-[9] whitespace-pre-wrap break-words text-[12px]/[1.5] text-preview">
       {keyword ? highlight(text || "", keyword) : text || "（空）"}

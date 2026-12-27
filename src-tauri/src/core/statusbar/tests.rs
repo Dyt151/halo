@@ -40,7 +40,6 @@ fn state(battery_present: bool, wifi: bool, bluetooth: Option<bool>) -> GlyphSta
         bluetooth_available: bluetooth.is_some(),
         bluetooth_powered: bluetooth.unwrap_or(false),
         audio_output: audio(0.6, false, true),
-        proxy: ProxyBar::Unknown,
     }
 }
 
@@ -248,24 +247,4 @@ fn tooltip_reads_out_the_drawn_regions() {
         glyph_tooltip(&sharing, &glyph_spec(&sharing, &forced_wifi)),
         "Halo · 电量 66% · 互联网共享 3 格（-52dBm） · 音量 3/4"
     );
-    // 代理：接管和失效都要占一格（失效那条是断网预警，不能省）；没接管时不占，
-    // 因为绝大多数时间系统代理都是关的，提示里挂一句「代理未接管」只是噪音。
-    let mut taken = state(true, true, None);
-    taken.proxy = ProxyBar::On;
-    assert_eq!(
-        glyph_tooltip(&taken, &glyph_spec(&taken, &options)),
-        "Halo · 电量 66% · Wi-Fi 3 格（-52dBm） · 代理已接管 · 音量 3/4"
-    );
-    taken.proxy = ProxyBar::Stale;
-    assert!(
-        glyph_tooltip(&taken, &glyph_spec(&taken, &options)).contains("代理已失效"),
-        "核心退出后提示要转成失效"
-    );
-    for quiet in [ProxyBar::Off, ProxyBar::Unknown] {
-        taken.proxy = quiet;
-        assert!(
-            !glyph_tooltip(&taken, &glyph_spec(&taken, &options)).contains("代理"),
-            "{quiet:?} 不该出现在提示里"
-        );
-    }
 }

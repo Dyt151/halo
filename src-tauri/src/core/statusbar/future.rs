@@ -15,7 +15,7 @@ pub struct Capability {
     pub name: &'static str,
     /// 当前构建是否真的实现了该能力。
     pub supported: bool,
-    /// 计划接入的批次（1 = 已实现，2 = 网络/蓝牙/VPN，3 = 私有能力）。
+    /// 计划接入的批次（1 = 已实现，2 = 网络/蓝牙，3 = 私有能力）。
     pub phase: u8,
     /// 给用户看的一句话说明。
     pub reason: Option<&'static str>,

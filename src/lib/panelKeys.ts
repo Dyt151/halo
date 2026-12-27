@@ -17,6 +17,8 @@ export interface PanelKeyContext {
   key: string;
   /** `e.metaKey || e.ctrlKey`。 */
   metaOrCtrl: boolean;
+  /** `e.shiftKey`（⇧⏎ 强制粘贴为纯文本）。 */
+  shiftKey?: boolean;
   /** 中文输入法组合中 / keyCode 229：一律不当作快捷键。 */
   composing: boolean;
   /** 焦点是否在面板搜索框上（搜索框聚焦时 ⌘1~9 / Enter 仍生效）。 */
@@ -53,9 +55,9 @@ export type PanelKeyAction =
   /** ⌘N 回贴第 N 条。 */
   | { type: "pasteIndex"; index: number }
   /** 搜索框内 Enter：先落地防抖查询，再回贴第一条。 */
-  | { type: "pasteSearch" }
+  | { type: "pasteSearch"; plain?: boolean }
   /** 非搜索框 Enter：回贴当前选中。 */
-  | { type: "pasteSelected" }
+  | { type: "pasteSelected"; plain?: boolean }
   | { type: "copy" }
   | { type: "toggleFavorite" }
   | { type: "delete" }
@@ -101,10 +103,11 @@ export function resolvePanelKey(ctx: PanelKeyContext): PanelKeyAction {
   if (ctx.key === "Enter") {
     // 卡片自己处理 Enter（并从卡片内 stopPropagation），这里不重复回贴。
     if (ctx.targetInClipCard) return { type: "ignore" };
+    const plain = !!ctx.shiftKey;
     // 搜索框内 Enter：防抖查询可能还没落地，须先 flush 再取第一条。
-    if (ctx.isSearch) return { type: "pasteSearch" };
+    if (ctx.isSearch) return { type: "pasteSearch", ...(plain ? { plain: true } : {}) };
     if (!hasCurrent(ctx)) return { type: "ignore" };
-    return { type: "pasteSelected" };
+    return { type: "pasteSelected", ...(plain ? { plain: true } : {}) };
   }
 
   if (ctx.metaOrCtrl && ctx.key.toLowerCase() === "c") {

@@ -10,6 +10,7 @@ interface Props {
   keyword?: string;
   onPaste: () => void;
   onCopy: () => void;
+  onPinToScreen?: () => void;
   onDelete: () => void;
   onToggleFavorite: (v: boolean) => void;
   onContextMenu: (e: React.MouseEvent) => void;
@@ -31,12 +32,17 @@ function rowTitle(clip: ClipItemType): string {
     return `${names[0] ?? "文件"} 等 ${names.length} 个文件`;
   }
   if (clip.content_type === "image") {
+    const ocrPreview = clip.preview?.trim() ?? "";
+    if (ocrPreview && !ocrPreview.startsWith("🖼")) {
+      return ocrPreview;
+    }
     const dims =
       clip.content.kind === "image" ? `${clip.content.value.width}×${clip.content.value.height}` : "";
     return dims ? `图片 ${dims}` : "图片";
   }
   if (clip.content_type === "html") return clip.preview || "网页片段";
-  const text = clip.content.kind === "text" ? clip.content.value : clip.preview;
+  const rawText = clip.content.kind === "text" ? clip.content.value : clip.preview;
+  const text = rawText.startsWith("halo-enc:v1:") ? clip.preview || "[已加密敏感内容]" : rawText;
   return text.replace(/\s+/g, " ").trim() || clip.preview || "（空）";
 }
 
@@ -76,15 +82,19 @@ export default function ClipRow({
   keyword,
   onPaste,
   onCopy,
+  onPinToScreen,
   onDelete,
   onToggleFavorite,
   onContextMenu,
   onOpenDetail,
 }: Props) {
   const title = rowTitle(clip);
-  const meta = [typeLabel(clip.content_type), clip.source_app ?? "未知来源"]
+  const imgDims =
+    clip.content.kind === "image" ? `${clip.content.value.width}×${clip.content.value.height}` : null;
+  const meta = [typeLabel(clip.content_type), imgDims, clip.source_app ?? "未知来源"]
     .filter(Boolean)
     .join(" · ");
+  const canPinToScreen = clip.content.kind === "image" || clip.content.kind === "text";
 
   return (
     <div
@@ -137,6 +147,14 @@ export default function ClipRow({
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
       >
+        {canPinToScreen && onPinToScreen && (
+          <CardIconBtn title="贴到屏幕" onClick={onPinToScreen}>
+            <svg viewBox="0 0 24 24" className="h-[13px] w-[13px]" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 17v5" />
+              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+            </svg>
+          </CardIconBtn>
+        )}
         {onOpenDetail && (
           <CardIconBtn title="查看全文" onClick={onOpenDetail}>
             <svg viewBox="0 0 24 24" className="h-[13px] w-[13px]" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

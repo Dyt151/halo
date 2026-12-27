@@ -11,58 +11,12 @@ use settings::Config;
 
 const CONFIG_KEY: &str = "app_config";
 const MIGRATION_MARKER_KEY: &str = "migrated_v6_defaults";
-/// v7：格式裁剪后刷新出厂盘的扩展名（补 heic，去掉 md/doc/odt/rtf/mhtml）。
-const RING_FORMATS_MARKER_KEY: &str = "migrated_v7_ring_formats";
 /// v8：状态栏面板新增网络/蓝牙，旧配置的模块列表里补齐这两项（只跑一次，
 /// 用户之后自己取消勾选不会被加回来）。
 const STATUSBAR_NETWORK_MARKER_KEY: &str = "migrated_v8_statusbar_network";
-/// v9：状态栏面板新增 VPN（代理），补齐到网络后面。
-const STATUSBAR_VPN_MARKER_KEY: &str = "migrated_v9_statusbar_vpn";
-
-/// 丢掉指向已删除格式的预设（ico / qoi / md / odt …）。
-///
-/// `TargetSpec` 对未知格式直接反序列化失败，整份 `Config` 就会解析失败，
-/// `ConfigService::new` 随即回落到默认值——用户的快捷键、容量、盘序全被重置。
-/// 所以在 `from_value` 之前先按 JSON 过滤：只放弃那条失效预设，其余配置保住。
-fn sanitize_removed_presets(value: &mut serde_json::Value) {
-    use crate::core::convert::ConvertFormat;
-
-    let Some(presets) = value
-        .get_mut("conversion")
-        .and_then(|c| c.get_mut("presets"))
-        .and_then(|p| p.as_array_mut())
-    else {
-        return;
-    };
-    presets.retain(|preset| {
-        let target_ok = match preset.get("target").and_then(|t| t.as_str()) {
-            Some("*") | None => true,
-            Some(raw) => ConvertFormat::from_ext(raw).is_some(),
-        };
-        let pages_ok = preset
-            .get("kind")
-            .and_then(|k| k.get("pdf_pages"))
-            .and_then(|p| p.get("to"))
-            .and_then(|t| t.as_str())
-            .map(|to| ConvertFormat::from_ext(to).is_some())
-            .unwrap_or(true);
-        target_ok && pages_ok
-    });
-}
 
 /// v6 一次性默认值迁移：旧默认「唤起面板 Control+C」「敏感策略 ignore」改成新默认
-/// （Control+Option+C / mask）。只在标记键不存在时执行一次——`Config::migrate()`
-/// 每次加载都跑，这种会覆盖用户有意选择的重写不能放进去。迁移过就写标记键，
-/// 用户之后自己改回 ⌃C / ignore 也原样保留。
-///
-/// 敏感策略迁移到 `Mask`（脱敏入库）而不是 `Flag`：老用户若沿用旧的 `ignore`，
-/// 静默丢条目的代价大于多打一个标记，但明文落盘的代价又比两者都大——
-/// 脱敏入库既不丢条目，也不留明文。
-///
-/// v7 一次性刷写出厂盘的扩展名表：旧配置的「图片」盘可能是在 heic 加入之前
-/// 建的，扩展名里没有 `heic`，拖 HEIC 会掉进兜底盘、找不到 HEIC 动作；同时
-/// 清掉已删除格式（md / doc / odt / rtf / mhtml）的残留。只动四个出厂 id，
-/// 自建盘保持原样。
+/// （Control+Option+C / mask）。只在标记键不存在时执行一次。
 fn migrate_user_defaults(
     conn: &rusqlite::Connection,
     config: &mut Config,
@@ -82,23 +36,6 @@ fn migrate_user_defaults(
             persist_config(conn, config)?;
         }
         set_marker(conn, MIGRATION_MARKER_KEY)?;
-    }
-
-    if !marker_set(conn, RING_FORMATS_MARKER_KEY)? {
-        let mut refreshed = false;
-        for profile in &mut config.ring.profiles {
-            if let Some(stock) = settings::stock_extensions(&profile.id) {
-                if profile.extensions != stock {
-                    profile.extensions = stock;
-                    refreshed = true;
-                }
-            }
-        }
-        if refreshed {
-            persist_config(conn, config)?;
-            changed = true;
-        }
-        set_marker(conn, RING_FORMATS_MARKER_KEY)?;
     }
 
     if !marker_set(conn, STATUSBAR_NETWORK_MARKER_KEY)? {
@@ -127,27 +64,6 @@ fn migrate_user_defaults(
             }
         }
         set_marker(conn, STATUSBAR_NETWORK_MARKER_KEY)?;
-    }
-
-    if !marker_set(conn, STATUSBAR_VPN_MARKER_KEY)? {
-        // 只补给「还留着网络模块」的旧配置：列表为空或网络被用户取消勾选，
-        // 都当成主动选择，不硬塞新模块。
-        let network_at = config
-            .statusbar
-            .sections
-            .iter()
-            .position(|id| id == "network");
-        let has_vpn = config.statusbar.sections.iter().any(|id| id == "vpn");
-        if let Some(index) = network_at.filter(|_| !has_vpn) {
-            config
-                .statusbar
-                .sections
-                .insert(index + 1, "vpn".to_string());
-            config.statusbar.normalize();
-            persist_config(conn, config)?;
-            changed = true;
-        }
-        set_marker(conn, STATUSBAR_VPN_MARKER_KEY)?;
     }
 
     Ok(changed)
@@ -236,7 +152,7 @@ impl ConfigService {
             .optional()?;
         match row {
             Some(json) => {
-                let mut value: serde_json::Value = serde_json::from_str(&json).map_err(|_| {
+                let value: serde_json::Value = serde_json::from_str(&json).map_err(|_| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Text,
@@ -246,7 +162,6 @@ impl ConfigService {
                         )),
                     )
                 })?;
-                sanitize_removed_presets(&mut value);
                 let mut config: Config = serde_json::from_value(value).map_err(|_| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
@@ -263,9 +178,16 @@ impl ConfigService {
                 migrate_user_defaults(&conn, &mut config)?;
                 Ok(config)
             }
-            // 首次启动没有配置文件：默认值也要过一遍迁移，否则 `ring.profiles`
-            // 是空的（默认 Profile 要按预设类别生成，不能写死在 `Default` 里）。
+            // 首次启动或本地库被删重建时：若 iCloud 散件库里存有 `vault/config.json`，
+            // 第一时间恢复用户的真实配置（横排卡片布局、快捷键、高度、状态栏等），避免退回出厂默认。
             None => {
+                #[cfg(not(test))]
+                if let Some(mut cloud_cfg) = crate::core::icloud::load_vault_config() {
+                    cloud_cfg.migrate();
+                    let _ = persist_config(&conn, &cloud_cfg);
+                    tracing::info!("本地配置为空，已自动从 iCloud 散件库恢复用户配置");
+                    return Ok(cloud_cfg);
+                }
                 let mut config = Config::default();
                 config.migrate();
                 Ok(config)
@@ -281,10 +203,16 @@ impl ConfigService {
     /// 写入整份配置（落库 + 更新缓存）。
     pub fn save(&self, config: Config) -> CommandResult<Config> {
         let _guard = self.write_lock.lock_ok();
-        self.save_inner(config)
+        self.save_inner(config, true)
     }
 
-    fn save_inner(&self, config: Config) -> CommandResult<Config> {
+    /// 仅落本地库与缓存（供从 iCloud 拉取远端 `vault/config.json` 时使用，避免回写死循环）。
+    pub fn save_local_only(&self, config: Config) -> CommandResult<Config> {
+        let _guard = self.write_lock.lock_ok();
+        self.save_inner(config, false)
+    }
+
+    fn save_inner(&self, config: Config, sync_cloud: bool) -> CommandResult<Config> {
         // 前端 patch 的 `ring` 子块可能来自旧缓存（格式 id / 旧的 jpeg_quality），
         // 落库前统一过一遍迁移，避免老字段又写回库里。
         let mut config = config;
@@ -299,33 +227,47 @@ impl ConfigService {
             )?;
         }
         *self.cache.write_ok() = config.clone();
+        #[cfg(not(test))]
+        if sync_cloud && config.icloud_sync_enabled {
+            crate::core::icloud::sync_config_to_vault(&config);
+        }
+        let _ = sync_cloud;
         Ok(config)
     }
 
-    /// 部分更新：合并字段（前端只传要改的字段）。
+    /// 部分更新：递归合并对象字段（前端或系统设置面板可只传要改的嵌套字段，如
+    /// `{"hotkeys": {"screenshot": "Command+Shift+A"}}` 或 `{"statusbar": {"glyph_colored": false}}`），
+    /// 不会覆盖同级其它字段；数组与标量仍整值替换。
     ///
     /// 「读-合并-写」全程持写锁，避免两处同时 patch 时后写覆盖先写（评审 F3）。
-    ///
-    /// 注意：合并只发生在**顶层**，嵌套子块是整块替换的。
-    /// 传 `{ "ring": { "option_tap": true } }` 会把 `ring.profiles` 等字段一并
-    /// 重置成默认值；调用方必须把整个子块传全（前端一律 `{...ring, 字段}`）。
     pub fn patch(&self, patch: serde_json::Value) -> CommandResult<Config> {
-        let _guard = self.write_lock.lock_ok();
-        let current = self.get();
-        let mut merged = serde_json::to_value(&current)?;
-        if let serde_json::Value::Object(map) = &mut merged {
-            if let serde_json::Value::Object(patch_map) = patch {
-                for (k, v) in patch_map {
-                    map.insert(k.clone(), v);
+        fn deep_merge(dst: &mut serde_json::Value, src: serde_json::Value) {
+            match (dst, src) {
+                (serde_json::Value::Object(dst_map), serde_json::Value::Object(src_map)) => {
+                    for (k, v) in src_map {
+                        match dst_map.get_mut(&k) {
+                            Some(existing) if existing.is_object() && v.is_object() => {
+                                deep_merge(existing, v);
+                            }
+                            _ => {
+                                dst_map.insert(k, v);
+                            }
+                        }
+                    }
+                }
+                (dst_slot, src_val) => {
+                    *dst_slot = src_val;
                 }
             }
         }
-        let config: Config = {
-            sanitize_removed_presets(&mut merged);
-            serde_json::from_value(merged)
-                .map_err(|e| AppError::with_details(5001, "配置项不合法", e.to_string()))?
-        };
-        self.save_inner(config)
+
+        let _guard = self.write_lock.lock_ok();
+        let current = self.get();
+        let mut merged = serde_json::to_value(&current)?;
+        deep_merge(&mut merged, patch);
+        let config: Config = serde_json::from_value(merged)
+            .map_err(|e| AppError::with_details(5001, "配置项不合法", e.to_string()))?;
+        self.save_inner(config, true)
     }
 
     /// 更新同步配置子块。
@@ -333,7 +275,7 @@ impl ConfigService {
         let _guard = self.write_lock.lock_ok();
         let mut cfg = self.get();
         cfg.sync = sync;
-        self.save_inner(cfg)
+        self.save_inner(cfg, true)
     }
 }
 
@@ -348,60 +290,7 @@ mod tests {
         conn
     }
 
-    fn profile<'a>(config: &'a mut Config, id: &str) -> &'a mut settings::RingProfile {
-        config
-            .ring
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == id)
-            .unwrap_or_else(|| panic!("缺少 {id} 盘"))
-    }
-
-    /// v7 只刷出厂盘、只跑一次：第二次不会把用户后来改的扩展名覆盖回去。
-    #[test]
-    fn v7_refreshes_stock_extensions_once() {
-        let conn = memory_db();
-        let mut config = Config::default();
-        config.migrate();
-        // 旧盘：图片缺 heic，文本残留 md。
-        profile(&mut config, "images").extensions = vec!["png".into(), "jpg".into()];
-        profile(&mut config, "text").extensions = vec!["md".into(), "txt".into()];
-        // 自建盘不动。
-        config.ring.profiles.push(settings::RingProfile {
-            id: "profile-mine".into(),
-            name: "自建".into(),
-            extensions: vec!["sketch".into()],
-            kind: settings::RingProfileKind::Normal,
-            preset_ids: vec!["img.jpg".into()],
-            back_ids: Vec::new(),
-        });
-
-        assert!(migrate_user_defaults(&conn, &mut config).expect("v7 迁移"));
-        assert_eq!(
-            profile(&mut config, "images").extensions,
-            settings::stock_extensions("images").expect("出厂表")
-        );
-        assert_eq!(
-            profile(&mut config, "text").extensions,
-            settings::stock_extensions("text").expect("出厂表")
-        );
-        assert_eq!(
-            profile(&mut config, "profile-mine").extensions,
-            vec!["sketch".to_string()]
-        );
-
-        // 用户之后自己改：标记已写，迁移不再覆盖。
-        profile(&mut config, "images").extensions = vec!["png".into()];
-        assert!(!migrate_user_defaults(&conn, &mut config).expect("第二次迁移"));
-        assert_eq!(
-            profile(&mut config, "images").extensions,
-            vec!["png".to_string()]
-        );
-    }
-
     /// v8 只把网络/蓝牙并进旧列表一次；用户之后取消勾选不会被加回来。
-    ///
-    /// v9（VPN）在同一趟里跑，所以期望值里带 vpn：它排在 network 后面。
     #[test]
     fn v8_adds_network_and_bluetooth_once() {
         let conn = memory_db();
@@ -420,7 +309,6 @@ mod tests {
             vec![
                 "battery".to_string(),
                 "network".to_string(),
-                "vpn".to_string(),
                 "bluetooth".to_string(),
                 "volume".to_string(),
                 "audio_input".to_string(),
@@ -433,55 +321,31 @@ mod tests {
         assert!(!config.statusbar.sections.iter().any(|id| id == "bluetooth"));
     }
 
-    /// v9 只在 network 后面补一格 vpn；标记只写一次，用户之后取消勾选不回来。
+    /// 系统设置面板只推嵌套子字段时，不得把同级其它字段重置成默认值。
     #[test]
-    fn v9_adds_vpn_only_next_to_network() {
-        // 前面的迁移标记先补上，这一趟只测 v9 自己。
-        fn only_v9() -> (rusqlite::Connection, Config) {
-            let conn = memory_db();
-            for key in [
-                MIGRATION_MARKER_KEY,
-                RING_FORMATS_MARKER_KEY,
-                STATUSBAR_NETWORK_MARKER_KEY,
-            ] {
-                set_marker(&conn, key).expect("标记");
-            }
-            let mut config = Config::default();
-            config.migrate();
-            (conn, config)
-        }
+    fn patch_deep_merges_nested_hotkeys_and_statusbar() {
+        let db = Arc::new(Mutex::new(memory_db()));
+        let svc = ConfigService::new(db);
+        let first = svc
+            .patch(serde_json::json!({
+                "hotkeys": { "toggle": "Command+Shift+V", "screenshot": "Option+A" },
+                "statusbar": { "glyph_colored": false, "glyph_center": "wifi" }
+            }))
+            .expect("first patch");
+        assert_eq!(first.hotkeys.toggle, "Command+Shift+V");
+        assert_eq!(first.hotkeys.screenshot, "Option+A");
+        assert!(!first.statusbar.glyph_colored);
+        assert_eq!(first.statusbar.glyph_center, "wifi");
 
-        // 网络模块被用户取消勾选：不硬塞新模块。
-        let (conn, mut config) = only_v9();
-        config.statusbar.sections = vec!["volume".into(), "input_source".into()];
-        assert!(!migrate_user_defaults(&conn, &mut config).expect("没有网络模块，不该改"));
-        assert_eq!(
-            config.statusbar.sections,
-            vec!["volume".to_string(), "input_source".to_string()]
-        );
-
-        let (conn, mut config) = only_v9();
-        config.statusbar.sections = vec![
-            "battery".into(),
-            "network".into(),
-            "volume".into(),
-            "input_source".into(),
-        ];
-        assert!(migrate_user_defaults(&conn, &mut config).expect("补 vpn"));
-        assert_eq!(
-            config.statusbar.sections,
-            vec![
-                "battery".to_string(),
-                "network".to_string(),
-                "vpn".to_string(),
-                "volume".to_string(),
-                "input_source".to_string(),
-            ]
-        );
-
-        // 标记已写：之后用户自己取消勾选 vpn，不会被加回来。
-        config.statusbar.sections.retain(|id| id != "vpn");
-        assert!(!migrate_user_defaults(&conn, &mut config).expect("第二次迁移"));
-        assert!(!config.statusbar.sections.iter().any(|id| id == "vpn"));
+        let second = svc
+            .patch(serde_json::json!({
+                "hotkeys": { "screenshot": "Command+Shift+A" },
+                "statusbar": { "enabled": true }
+            }))
+            .expect("partial nested patch");
+        assert_eq!(second.hotkeys.toggle, "Command+Shift+V");
+        assert_eq!(second.hotkeys.screenshot, "Command+Shift+A");
+        assert!(!second.statusbar.glyph_colored);
+        assert_eq!(second.statusbar.glyph_center, "wifi");
     }
 }

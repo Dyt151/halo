@@ -312,16 +312,6 @@ export function LockGlyph({ className = "h-[10px] w-[10px]" }: { className?: str
 }
 
 /** 正版 `personalhotspot`：已连接的个人热点在行尾多画一枚。 */
-/** 正版 `person.shield`（macOS 网络设置里 VPN 用的那枚）：接管时盾里带勾。 */
-export function ShieldGlyph({ checked }: { checked: boolean }) {
-  return (
-    <Svg className="h-[15px] w-[15px]" strokeWidth={1.8}>
-      <path d="M12 3 4.5 5.8v5.4c0 4.5 3.1 7.6 7.5 9.6 4.4-2 7.5-5.1 7.5-9.6V5.8z" />
-      {checked && <path d="m9 11.5 2.2 2.2L15.2 9.6" />}
-    </Svg>
-  );
-}
-
 export function HotspotGlyph({ className = "h-[15px] w-[15px]" }: { className?: string }) {
   return (
     <Svg className={className} strokeWidth={1.8}>

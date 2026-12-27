@@ -11,11 +11,15 @@
 //! 为什么用文件队列而不是 XPC：主程序不是 launchd 常驻服务，没有稳定的
 //! Mach service；文件队列在 App 未运行时也不会丢请求，启动后补执行即可。
 
+use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::Deserialize;
 use tauri::AppHandle;
 
@@ -27,17 +31,22 @@ const APP_GROUP_ID: &str = "group.com.halo.desktop";
 const QUEUE_SUBDIR: &str = "HaloFinder/Requests";
 /// 扩展的 .appex 名称。
 const APPEX_NAME: &str = "HaloFinderExtension.appex";
+/// URL scheme 协议名。
+const FINDER_URL_SCHEME: &str = "halo-finder";
 /// 菜单动作与执行之间通常只隔几百毫秒；太旧的请求不执行，避免 App 长时间
 /// 未运行时开机后突然建出一堆文件。
 const MAX_REQUEST_AGE_MS: u64 = 10 * 60 * 1000;
-/// 轮询间隔。250ms 足够让右键动作看起来是即时的，也不会明显耗电。
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// 扩展写入的请求体。
+static DENIED_QUEUE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static SEEN_REQUEST_IDS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+/// 扩展写入 / URL 携带的请求体。
 ///
 /// 字段不能随手改名：Swift 侧 `FinderSync.swift` 的 `payload` 与此对应。
 #[derive(Debug, Deserialize)]
 struct ExtensionRequest {
+    #[serde(default)]
+    id: Option<String>,
     action: String,
     #[serde(default)]
     paths: Vec<String>,
@@ -47,25 +56,260 @@ struct ExtensionRequest {
     created_at: u64,
 }
 
+/// 入口：处理来自 `RunEvent::Opened` 的 `halo-finder://` URL。
+///
+/// - `halo-finder://action?payload=<base64url-json>`：Finder 扩展投递的右键动作；
+/// - `halo-finder://config?payload=<base64url-json-patch>`：系统设置 Halo.prefPane 推送的配置改动；
+/// - `halo-finder://open?page=<section>`：系统设置打开 Halo 指定页面或剪贴板面板；
+/// - `halo-finder://command?name=<cmd>`：系统设置执行快捷命令（Finder 扩展/防休眠/授权/退出）；
+/// - `halo-finder://wake`：兼容旧版扩展，触发一次立即扫队列。
+pub fn handle_url(app: &AppHandle, raw_url: &str) {
+    use tauri::Manager;
+
+    let Ok(url) = tauri::Url::parse(raw_url) else {
+        tracing::warn!(raw_url, "无法解析 Finder URL");
+        return;
+    };
+    if url.scheme() != FINDER_URL_SCHEME {
+        return;
+    }
+
+    match url.host_str() {
+        Some("action") => match parse_url_request(&url) {
+            Ok(request) => {
+                if is_stale(request.created_at) {
+                    tracing::info!("忽略过期的 Finder URL 请求");
+                    return;
+                }
+                if is_duplicate(request.id.as_deref()) {
+                    tracing::debug!("忽略重复的 Finder 请求 id={:?}", request.id);
+                    return;
+                }
+                tracing::info!(
+                    action = %request.action,
+                    paths = request.paths.len(),
+                    container = ?request.container,
+                    "收到 Finder URL 动作"
+                );
+                std::thread::Builder::new()
+                    .name("finder-url-action".into())
+                    .spawn(move || {
+                        if let Err(err) = handle_request(request) {
+                            tracing::warn!("Finder 动作执行失败: {err}");
+                            super::notify("Halo", &format!("Finder 动作失败：{err}"));
+                        }
+                    })
+                    .ok();
+            }
+            Err(err) => {
+                tracing::warn!("解析 Finder URL 载荷失败: {err}");
+            }
+        },
+        Some("config") => {
+            let Some(encoded) = url
+                .query_pairs()
+                .find(|(k, _)| k == "payload")
+                .map(|(_, v)| v.into_owned())
+            else {
+                return;
+            };
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&encoded)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&encoded));
+            let Ok(bytes) = decoded else {
+                tracing::warn!("系统设置 config payload 解码失败");
+                return;
+            };
+            let Ok(patch) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                tracing::warn!("系统设置 config JSON 解析失败");
+                return;
+            };
+            let state = app.state::<crate::state::AppState>();
+            if let Err(err) = crate::commands::apply_config_patch(&state, patch) {
+                tracing::warn!("系统设置推送配置失败: {err}");
+            } else {
+                tracing::info!("已应用来自系统设置面板的配置更新");
+            }
+        }
+        Some("open") => {
+            let page = url
+                .query_pairs()
+                .find(|(k, _)| k == "page")
+                .map(|(_, v)| v.into_owned());
+            match page.as_deref() {
+                Some("panel") => crate::window::show_panel_window(app),
+                _ => crate::window::show_main_window_with_page(app, page),
+            }
+        }
+        Some("command") => {
+            let Some(name) = url
+                .query_pairs()
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v.into_owned())
+            else {
+                return;
+            };
+            let state = app.state::<crate::state::AppState>();
+            match name.as_str() {
+                "finder_on" => {
+                    let _ = super::set_extension_enabled(true);
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "finder_off" => {
+                    let _ = super::set_extension_enabled(false);
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "keep_awake_0" => {
+                    let _ = crate::core::statusbar::set_keep_awake(0);
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "keep_awake_30" => {
+                    let _ = crate::core::statusbar::set_keep_awake(30);
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "keep_awake_60" => {
+                    let _ = crate::core::statusbar::set_keep_awake(60);
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "keep_awake_-1" => {
+                    let _ = crate::core::statusbar::set_keep_awake(-1);
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "close_all_pins" => {
+                    let _ = crate::window::close_all_pin_windows(app);
+                }
+                "screenshot" => {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(220));
+                        crate::core::snap::start_screenshot();
+                    });
+                }
+                "ai_ask" => {
+                    let prompt = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "text")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    let title = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "title")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_else(|| "Gemini · 快捷问答".to_string());
+                    if !prompt.trim().is_empty() {
+                        crate::core::snap::ask_ai_popup(&title, &prompt, 735.0, 560.0);
+                    }
+                }
+                "translate" => {
+                    let text = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "text")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    let y = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "y")
+                        .and_then(|(_, v)| v.parse::<f64>().ok())
+                        .unwrap_or(560.0);
+                    if !text.trim().is_empty() {
+                        crate::core::snap::translate_native(&text, 735.0, y);
+                    }
+                }
+                "request_ax" => {
+                    let _ = crate::core::paste::request_accessibility_permission();
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "repair_screen_capture" => {
+                    let _ = Command::new("/usr/bin/tccutil")
+                        .args(["reset", "ScreenCapture", "com.halo.desktop"])
+                        .status();
+                    let _ = crate::core::snap::request_screen_capture();
+                    let _ = Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                        .spawn();
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "login_on" => {
+                    let _ = crate::commands::apply_login_item(&state, true);
+                }
+                "login_off" => {
+                    let _ = crate::commands::apply_login_item(&state, false);
+                }
+                "open_icloud_shortcuts" => {
+                    crate::core::icloud::open_shortcuts_folder();
+                }
+                "rebuild_icloud_index" => {
+                    std::thread::spawn(|| {
+                        let _ = crate::core::icloud::rebuild_index_now();
+                    });
+                }
+                "refresh_bridge" => {
+                    crate::commands::write_settings_bridge(&state);
+                }
+                "quit" => {
+                    crate::core::snap::stop();
+                    app.exit(0);
+                }
+                other => {
+                    tracing::debug!(other, "忽略未知系统设置命令");
+                }
+            }
+        }
+        Some("wake") => {
+            std::thread::Builder::new()
+                .name("finder-wake-drain".into())
+                .spawn(drain)
+                .ok();
+        }
+        other => {
+            tracing::debug!(?other, "忽略未知的 halo-finder URL host");
+        }
+    }
+}
+
+fn parse_url_request(url: &tauri::Url) -> Result<ExtensionRequest, String> {
+    let encoded = url
+        .query_pairs()
+        .find(|(k, _)| k == "payload")
+        .map(|(_, v)| v.into_owned())
+        .ok_or_else(|| "缺少 payload 查询参数".to_string())?;
+
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&encoded))
+        .map_err(|err| format!("payload base64url 解码失败：{err}"))?;
+
+    serde_json::from_slice(&decoded).map_err(|err| format!("payload JSON 解析失败：{err}"))
+}
+
+fn is_duplicate(id: Option<&str>) -> bool {
+    let Some(id) = id.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let cache = SEEN_REQUEST_IDS.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)));
+    let Ok(mut guard) = cache.lock() else {
+        return false;
+    };
+    if guard.iter().any(|existing| existing == id) {
+        return true;
+    }
+    if guard.len() >= 64 {
+        guard.pop_front();
+    }
+    guard.push_back(id.to_string());
+    false
+}
+
 /// 启动轮询。只在 macOS 调用。
 pub fn start(_app: AppHandle) {
-    // 注册与「桌面右键接管」都放后台：`pluginkit -a` 是异步落库的，立刻读
-    // `pluginkit -m -i` 会拿到「未安装」，于是桌面菜单按「未启用」初始化，
-    // 用户看到的现象就是「右键菜单没 Halo 项了」。这里轮询到条目真的
-    // 出现为止，再按真实状态启停桌面菜单。
+    // 注册与「桌面右键接管」放后台；扩展主通道已走 `halo-finder://action` 即时送达，
+    // 文件队列只需启动时补扫一次 + 收到 `halo-finder://wake` 时按需扫，不再每 500ms 永久唤醒。
     std::thread::Builder::new()
         .name("finder-extension-boot".into())
         .spawn(|| {
             register_and_verify();
+            drain();
         })
         .ok();
-
-    tauri::async_runtime::spawn(async move {
-        loop {
-            drain();
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    });
 }
 
 /// 查询扩展状态。
@@ -298,11 +542,27 @@ fn app_bundle_path() -> Option<PathBuf> {
     contents.parent().map(Path::to_path_buf)
 }
 
-/// 扫描所有候选队列目录。
+/// 扫描所有候选队列目录（兜底通道）。
 fn drain() {
+    let denied = DENIED_QUEUE_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
     for dir in request_dirs() {
-        let Ok(entries) = fs::read_dir(&dir) else {
+        if denied.lock().map(|g| g.contains(&dir)).unwrap_or(false) {
             continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                if let Ok(mut g) = denied.lock() {
+                    if g.insert(dir.clone()) {
+                        tracing::info!(
+                            dir = %dir.display(),
+                            "扩展容器队列目录受 macOS App Data Protection 隔离，已跳过轮询（当前使用 URL scheme 即时通道）"
+                        );
+                    }
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         let mut requests: Vec<PathBuf> = entries
             .flatten()
@@ -341,6 +601,11 @@ fn process_file(path: &Path) {
 
     if is_stale(request.created_at) {
         tracing::info!("忽略过期的 Finder 请求 {}", path.display());
+        let _ = fs::remove_file(path);
+        return;
+    }
+
+    if is_duplicate(request.id.as_deref()) {
         let _ = fs::remove_file(path);
         return;
     }
@@ -483,6 +748,7 @@ mod tests {
     #[test]
     fn unknown_action_is_rejected_before_touching_files() {
         let request = ExtensionRequest {
+            id: None,
             action: "newWpsWriter".to_string(),
             paths: Vec::new(),
             container: None,
@@ -490,5 +756,27 @@ mod tests {
         };
         let err = handle_request(request).expect_err("unknown action");
         assert!(err.contains("未知动作"));
+    }
+
+    #[test]
+    fn parses_url_payload_with_unicode_paths() {
+        let json = r#"{"id":"req-1","action":"newTextFile","paths":["/Users/demo/Desktop/每个领导"],"container":"/Users/demo/Desktop/每个领导","created_at":1798216928805}"#;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes());
+        let url = tauri::Url::parse(&format!("halo-finder://action?payload={encoded}"))
+            .expect("valid url");
+        let req = parse_url_request(&url).expect("parse url request");
+        assert_eq!(req.id.as_deref(), Some("req-1"));
+        assert_eq!(req.action, "newTextFile");
+        assert_eq!(req.paths, vec!["/Users/demo/Desktop/每个领导"]);
+        assert_eq!(req.container.as_deref(), Some("/Users/demo/Desktop/每个领导"));
+        assert_eq!(req.created_at, 1798216928805);
+    }
+
+    #[test]
+    fn duplicate_request_ids_are_filtered() {
+        let unique = format!("test-dedup-{}", std::process::id());
+        assert!(!is_duplicate(Some(&unique)));
+        assert!(is_duplicate(Some(&unique)));
+        assert!(!is_duplicate(None));
     }
 }

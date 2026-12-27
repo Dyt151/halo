@@ -159,13 +159,6 @@ pub fn glyph_tooltip(state: &GlyphState, spec: &glyph::GlyphSpec) -> String {
         }
         glyph::CenterGlyph::Clipboard => {}
     }
-    // 代理紧跟网络：它说的是「这些流量现在走哪儿」，而且失效那一档必须比音量显眼。
-    match state.proxy {
-        ProxyBar::On => parts.push("代理已接管".to_string()),
-        ProxyBar::Stale => parts.push("代理已失效（去面板关掉）".to_string()),
-        // 没接管和还没读过都不占提示语：机器上绝大多数时间都是这两种。
-        ProxyBar::Off | ProxyBar::Unknown => {}
-    }
     if let Some(steps) = spec.volume_steps() {
         parts.push(if steps == 0 {
             "已静音".to_string()

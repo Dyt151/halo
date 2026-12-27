@@ -22,8 +22,9 @@ describe("normalizeSection · 存量旧值必须回落，不能白屏", () => {
     expect(normalizeSection("settings")).toBe("general");
   });
 
-  it("旧别名「convert」落到环形转换", () => {
-    expect(normalizeSection("convert")).toBe("ring");
+  it("已下线的环形转换与旧别名「convert」落到通用", () => {
+    expect(normalizeSection("ring")).toBe("general");
+    expect(normalizeSection("convert")).toBe("general");
   });
 });
 
@@ -32,7 +33,6 @@ describe("normalizeSection · 现存分区原样透传", () => {
     for (const page of [
       "general",
       "clipboard",
-      "ring",
       "context-menu",
       "statusbar",
       "sync",
@@ -61,7 +61,6 @@ describe("normalizeSection · 空值与未知值", () => {
     const known = new Set([
       "general",
       "clipboard",
-      "ring",
       "context-menu",
       "statusbar",
       "sync",
@@ -69,7 +68,7 @@ describe("normalizeSection · 空值与未知值", () => {
       "about",
       "history",
     ]);
-    for (const raw of ["permissions", "hotkeys", "settings", "convert", "about", "nope", ""]) {
+    for (const raw of ["permissions", "hotkeys", "settings", "convert", "ring", "about", "nope", ""]) {
       const out = normalizeSection(raw);
       expect(out === null || known.has(out)).toBe(true);
     }

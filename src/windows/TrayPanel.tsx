@@ -9,9 +9,8 @@
  */
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { api } from "../lib/ipc";
+import { api, type KeepAwakeStatus } from "../lib/ipc";
 import { errorMessage } from "../lib/errors";
-import { useAppVersion } from "../lib/version";
 import { chargeToFullPresentation } from "../lib/chargeToFull";
 import type { ChargeToFullPhase, ChargeToFullPresentation } from "../lib/chargeToFull";
 import { onTrayHidden, onTrayShown } from "../lib/windows";
@@ -32,7 +31,6 @@ import {
   BatteryGlyph,
   BluetoothGlyph,
   CableGlyph,
-  EllipsisCircleGlyph,
   GearGlyph,
   ICON_COLUMN,
   KeyboardGlyph,
@@ -40,7 +38,6 @@ import {
   PowerGlyph,
   RefreshGlyph,
   SpeakerGlyph,
-  ShieldGlyph,
   bluetoothDeviceGlyph,
   WifiGlyph,
 } from "./tray/glyphs";
@@ -59,9 +56,6 @@ import {
   InputSourceDetailPage,
   WifiDetailPage,
 } from "./tray/detailPages";
-import { ProxyNodesPage, ProxyOverviewPage } from "./tray/proxyPage";
-import { useProxyPanel } from "./tray/useProxyPanel";
-import { isStaleTakeover, proxySubtitle, proxyTitle } from "../lib/proxyPanel";
 import {
   MAX_VISIBLE_BLUETOOTH_DEVICES,
   batterySubtitle,
@@ -73,7 +67,6 @@ import {
 const DEFAULT_SECTIONS: StatusBarSection[] = [
   "battery",
   "network",
-  "vpn",
   "bluetooth",
   "volume",
   "audio_input",
@@ -83,11 +76,10 @@ const DEFAULT_SECTIONS: StatusBarSection[] = [
 
 
 /** 二级页（正版的 NavigationStack：一次只压一层，Esc 先返回再收起）。 */
-type DetailPage = "battery" | "input_source" | "wifi" | "vpn";
+type DetailPage = "battery" | "input_source" | "wifi";
 
 export default function TrayPanel() {
   const config = useClipStore((s) => s.config);
-  const version = useAppVersion();
   const [snapshot, setSnapshot] = useState<StatusBarSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -100,12 +92,17 @@ export default function TrayPanel() {
   /** Wi‑Fi 二级页读数：一次全信道扫描要一秒，只在进页/点刷新时拉。 */
   const [wifiScan, setWifiScan] = useState<StatusBarWifiScan | null>(null);
   const [wifiScanning, setWifiScanning] = useState(false);
+  /** 面板当前是否可见：隐藏态 WKWebView 的 document.hidden 常仍为 false，用 state 显式启停定时器实现后台 0 唤醒。 */
+  const [visible, setVisible] = useState(true);
   const [bluetoothExpanded, setBluetoothExpanded] = useState(false);
   /** 无线麦 SayAll（第三方 App）：只在面板弹出时查一次，不进 150ms 的读数轮询。 */
   const [sayall, setSayall] = useState<SayAllState | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  /** 每次弹出加一：把「弹出补读数」的时序交给代理页的 hook，不在这里堆状态。 */
-  const [shownAt, setShownAt] = useState(0);
+  /** 防休眠状态（原生 IOKit assertion）。 */
+  const [keepAwake, setKeepAwake] = useState<KeepAwakeStatus>({
+    active: false,
+    remaining_secs: null,
+    preset_minutes: 0,
+  });
   /** 开关类操作进行中：避免连点，也让用户看到状态在等系统。 */
   const [busy, setBusy] = useState<{ network: boolean; bluetooth: boolean }>({
     network: false,
@@ -141,9 +138,6 @@ export default function TrayPanel() {
     DEFAULT_SECTIONS.includes(id),
   );
 
-  /** 代理页的读数、轮询与四种写操作；没开 VPN 模块时一条命令都不发。 */
-  const proxy = useProxyPanel(sections.includes("vpn"), shownAt, detail === "vpn");
-
   const refresh = useCallback(async () => {
     try {
       const next = await api.statusBarState();
@@ -163,6 +157,23 @@ export default function TrayPanel() {
       setSayall(await api.sayAllState());
     } catch {
       setSayall(null);
+    }
+  }, []);
+
+  const refreshKeepAwake = useCallback(async () => {
+    try {
+      setKeepAwake(await api.statusBarKeepAwakeState());
+    } catch {
+      // 忽略异常
+    }
+  }, []);
+
+  const selectKeepAwake = useCallback(async (minutes: number) => {
+    try {
+      const next = await api.statusBarSetKeepAwake(minutes);
+      setKeepAwake(next);
+    } catch (e) {
+      setError(errorMessage(e));
     }
   }, []);
 
@@ -215,24 +226,36 @@ export default function TrayPanel() {
     let unsubHide: (() => void) | undefined;
     void refresh();
     void refreshSayAll();
+    void refreshKeepAwake();
     void onTrayShown(() => {
-      setMenuOpen(false);
-      setShownAt((count) => count + 1);
+      setVisible(true);
+      setChargePhase((prev) =>
+        prev.kind === "failed" || prev.kind === "cancelFailed" ? { kind: "idle" } : prev,
+      );
       replayEntrance();
       void refresh();
       void refreshSayAll();
+      void refreshKeepAwake();
     }).then((fn) => {
       unsubShow = fn;
     });
     void onTrayHidden(() => {
+      setVisible(false);
       setDetail(null);
     }).then((fn) => {
       unsubHide = fn;
     });
-    // 面板可见期间每 150ms 跟一次系统音量：键盘/触控栏调音量时滑条要动。
+    return () => {
+      unsubShow?.();
+      unsubHide?.();
+    };
+  }, [refresh, refreshKeepAwake, refreshSayAll, replayEntrance]);
+
+  // 面板可见期间每 150ms 跟一次系统音量：收起后立刻 clearInterval，后台 0 次 JS 定时器唤醒。
+  useEffect(() => {
+    if (!visible) return;
     const poll = setInterval(() => {
-      if (document.hidden) return;
-      if (editingVolume.current) return;
+      if (document.hidden || editingVolume.current) return;
       void api
         .statusBarAudioLevels()
         .then((levels) => {
@@ -258,13 +281,12 @@ export default function TrayPanel() {
     }, 150);
     return () => {
       clearInterval(poll);
-      unsubShow?.();
-      unsubHide?.();
     };
-  }, [refresh, replayEntrance]);
+  }, [visible]);
+
   // 电池详情页：正版打开时立刻读一次，之后有功率就 2 秒、没有就 15 秒。
   useEffect(() => {
-    if (detail !== "battery") return;
+    if (!visible || detail !== "battery") return;
     let cancelled = false;
     setDetailsLoading(true);
     const load = () => {
@@ -286,12 +308,12 @@ export default function TrayPanel() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [detail]);
+  }, [visible, detail]);
 
-  // 「立即充满电」读数：只在面板可见时每 2 秒读一次，打开面板立刻读。
+  // 「立即充满电」读数：仅在面板可见时启动定时器，打开瞬间立刻拉取，收起立刻清定时器。
   useEffect(() => {
+    if (!visible) return;
     let cancelled = false;
-    let unsub: (() => void) | undefined;
     const load = () => {
       if (document.hidden) return;
       void api
@@ -303,20 +325,11 @@ export default function TrayPanel() {
     };
     load();
     const interval = setInterval(load, 2000);
-    void onTrayShown(() => {
-      setChargePhase((prev) =>
-        prev.kind === "failed" || prev.kind === "cancelFailed" ? { kind: "idle" } : prev,
-      );
-      load();
-    }).then((fn) => {
-      unsub = fn;
-    });
     return () => {
       cancelled = true;
       clearInterval(interval);
-      unsub?.();
     };
-  }, []);
+  }, [visible]);
 
   // 内容高度 → 窗口高度（Rust 会 clamp 到 720 并重新贴到图标下方）。
   useEffect(() => {
@@ -330,22 +343,13 @@ export default function TrayPanel() {
     const observer = new ResizeObserver(report);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [snapshot, details, wifiScan, wifiScanning, sections.length, detail, bluetoothExpanded, menuOpen, proxy]);
+  }, [snapshot, details, wifiScan, wifiScanning, sections.length, detail, bluetoothExpanded]);
 
   // Esc：正版先返回上一层，已在根页面才收起面板（窗口失焦由 Rust 处理）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
-      if (menuOpen) {
-        setMenuOpen(false);
-        return;
-      }
-      // 节点清单是代理页里的第三层：先退回概览，再退才算离开这一格。
-      if (proxy.group) {
-        proxy.closeGroup();
-        return;
-      }
       if (detail) {
         setDetail(null);
         return;
@@ -354,12 +358,7 @@ export default function TrayPanel() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [detail, menuOpen, proxy]);
-
-  // 离开代理页时退回概览：下次进来不该还停在某个组的节点清单上。
-  useEffect(() => {
-    if (detail !== "vpn") proxy.closeGroup();
-  }, [detail, proxy]);
+  }, [detail]);
 
   const setVolumeOptimistic = useCallback(
     (scope: AudioScope, value: number) => {
@@ -628,6 +627,45 @@ export default function TrayPanel() {
             }
           />
           <ChargeToFullAction presentation={chargeToFull} onAction={runChargeToFull} />
+          {/* 原生防休眠快捷档位（挂长任务/看图纸防熄屏） */}
+          <div className="flex items-center justify-between gap-[6px] pl-[32px] pt-[2px]">
+            <span className="text-[11px]/[14px] text-white/55">
+              {keepAwake.active
+                ? keepAwake.remaining_secs !== null
+                  ? `防休眠 · 剩 ${Math.max(1, Math.ceil(keepAwake.remaining_secs / 60))} 分`
+                  : "防休眠 · 一直唤醒"
+                : "防休眠"}
+            </span>
+            <div className="flex items-center gap-[3px] rounded-full bg-white/[0.06] p-[2px]">
+              {(
+                [
+                  { label: "关", minutes: 0 },
+                  { label: "30分", minutes: 30 },
+                  { label: "1时", minutes: 60 },
+                  { label: "一直", minutes: -1 },
+                ] as const
+              ).map((opt) => {
+                const active = keepAwake.active
+                  ? keepAwake.preset_minutes === opt.minutes
+                  : opt.minutes === 0;
+                return (
+                  <button
+                    key={opt.minutes}
+                    type="button"
+                    onClick={() => void selectKeepAwake(opt.minutes)}
+                    className={cx(
+                      "rounded-full px-[7px] py-[2px] text-[10.5px]/[13px] transition-colors",
+                      active
+                        ? "bg-white/20 font-medium text-white"
+                        : "text-white/55 hover:text-white/85",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       );
     }
@@ -666,32 +704,6 @@ export default function TrayPanel() {
                 <GearGlyph />
               </IconAction>
             </>
-          }
-        />
-      );
-    }
-
-    if (id === "vpn") {
-      // 代理的读数不在快照里（要起子进程问 networksetup 和控制口），单独一轮拉取。
-      const stale = isStaleTakeover(proxy.page);
-      return (
-        <SummaryRow
-          icon={<ShieldGlyph checked={proxy.page?.takeover === true} />}
-          iconClass={
-            stale
-              ? "text-[#ff9f0a]"
-              : proxy.page?.takeover
-                ? "text-[color:var(--panel-accent)]"
-                : "text-white/60"
-          }
-          title={proxyTitle(proxy.page)}
-          subtitle={proxySubtitle(proxy.page, proxy.speed)}
-          chevron
-          onActivate={() => setDetail("vpn")}
-          trailing={
-            <IconAction label="打开 FlClash" onClick={proxy.openApp}>
-              <GearGlyph />
-            </IconAction>
           }
         />
       );
@@ -883,39 +895,6 @@ export default function TrayPanel() {
         onOpenLocationSettings={() => void api.statusBarOpenPane("location")}
         onOpenSettings={openWifiSettingsFromPage}
       />
-    ) : detail === "vpn" ? (
-      proxy.group ? (
-        <ProxyNodesPage
-          group={proxy.group}
-          nodes={proxy.nodes}
-          testing={proxy.testing}
-          busy={proxy.busy}
-          notice={proxy.notice}
-          onBack={proxy.closeGroup}
-          onSelect={proxy.selectNode}
-          onTestLatency={proxy.testLatency}
-          onDismissNotice={proxy.dismissNotice}
-        />
-      ) : (
-        <ProxyOverviewPage
-          page={proxy.page}
-          loading={proxy.loading}
-          busy={proxy.busy}
-          notice={proxy.notice}
-          autoSwitch={proxy.autoSwitch}
-          autoSwitchBusy={proxy.autoSwitchBusy}
-          onBack={() => setDetail(null)}
-          onRefresh={proxy.reload}
-          onTakeover={proxy.setTakeover}
-          onMode={proxy.setMode}
-          onOpenGroup={proxy.openGroup}
-          onOpenApp={proxy.openApp}
-          onDismissNotice={proxy.dismissNotice}
-          onAutoSwitchConfig={proxy.setAutoSwitchConfig}
-          onRouterSecret={proxy.setRouterSecret}
-          onCheckAutoSwitch={proxy.checkAutoSwitchNow}
-        />
-      )
     ) : null;
 
   return (
@@ -964,57 +943,9 @@ export default function TrayPanel() {
 
             {!loading && renderedSections.length === 0 && (
               <p className="py-[10px] text-center text-[12px] text-white/50">
-                没有启用的面板项目，可在「设置 → 状态栏图标」里勾选。
+                没有启用的面板项目，可在「系统设置 → Halo」里勾选。
               </p>
             )}
-
-            <div className={cx(DIVIDER, "my-[2px] opacity-60")} />
-
-            <div className="flex items-center gap-[8px] text-[12px]/[16px] text-white/60">
-              <button
-                type="button"
-                onClick={() => void api.statusBarOpenSettings()}
-                className="flex min-h-[24px] min-w-0 flex-1 items-center gap-[6px] text-left outline-none hover:text-white"
-              >
-                <GearGlyph className="h-[13px] w-[13px] shrink-0" />
-                <span className="truncate">设置…</span>
-              </button>
-
-              {version && (
-                <span className="shrink-0 tabular-nums text-white/45">{version}</span>
-              )}
-
-              <div className="relative flex shrink-0 items-center">
-                <button
-                  type="button"
-                  aria-label="更多"
-                  title="更多"
-                  aria-expanded={menuOpen}
-                  onClick={() => setMenuOpen((open) => !open)}
-                  className="grid h-[24px] w-[24px] place-items-center rounded-[5px] outline-none hover:bg-white/[0.08] hover:text-white"
-                >
-                  <EllipsisCircleGlyph />
-                </button>
-
-                {menuOpen && (
-                  <>
-                    <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
-                    <div className="menu absolute bottom-[28px] right-0 z-20 animate-pop-in !min-w-[160px]">
-                      <button
-                        type="button"
-                        className="menu-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          void api.quitApp();
-                        }}
-                      >
-                        退出 Halo
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
           </>
         )}
       </div>

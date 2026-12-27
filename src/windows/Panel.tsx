@@ -61,6 +61,7 @@ export default function Panel() {
   const error = useClipStore((s) => s.error);
   const refresh = useClipStore((s) => s.refresh);
   const paste = useClipStore((s) => s.paste);
+  const pastePlain = useClipStore((s) => s.pastePlain);
   const copyClip = useClipStore((s) => s.copy);
   const remove = useClipStore((s) => s.remove);
   const toggleFavorite = useClipStore((s) => s.toggleFavorite);
@@ -123,6 +124,15 @@ export default function Panel() {
     }, closeAnimMs);
     return true;
   }, [closeAnimMs]);
+
+  /** 复制成功后自动收起面板，不必再按一次快捷键关闭。 */
+  const copyAndClose = useCallback(
+    async (id: number) => {
+      const ok = await copyClip(id);
+      if (ok) closePanel();
+    },
+    [copyClip, closePanel],
+  );
 
   // 切筛选/改关键词：回到第一条。
   useEffect(() => {
@@ -214,6 +224,7 @@ export default function Panel() {
       const action = resolvePanelKey({
         key: e.key,
         metaOrCtrl: !!(e.metaKey || e.ctrlKey),
+        shiftKey: e.shiftKey,
         composing: e.isComposing || e.keyCode === 229,
         isSearch,
         searchEmpty: keyword.trim().length === 0,
@@ -263,7 +274,7 @@ export default function Panel() {
             // 查询后列表已更新，序号要从最新状态取，不能读本次渲染的闭包值。
             const latest = useClipStore.getState().items[0];
             if (!latest) return;
-            const outcome = await paste(latest.id);
+            const outcome = await (action.plain ? pastePlain(latest.id) : paste(latest.id));
             if (outcome && autoCloseAfterPaste) void closePanel();
           })();
           return;
@@ -273,7 +284,7 @@ export default function Panel() {
           if (!current) return;
           e.preventDefault();
           void (async () => {
-            const outcome = await paste(current.id);
+            const outcome = await (action.plain ? pastePlain(current.id) : paste(current.id));
             if (outcome && autoCloseAfterPaste) void closePanel();
           })();
           return;
@@ -282,7 +293,7 @@ export default function Panel() {
           const current = items[selected];
           if (!current) return;
           e.preventDefault();
-          void copyClip(current.id);
+          void copyAndClose(current.id);
           return;
         }
         case "toggleFavorite": {
@@ -320,15 +331,17 @@ export default function Panel() {
     boardStyle,
     closePanel,
     confirmOnDelete,
-    copyClip,
+    copyAndClose,
     flushSearch,
     hasFilter,
     items,
     keyword,
     numHotkeyEnabled,
     paste,
+    pastePlain,
     remove,
     selected,
+    setKeyword,
     toggleFavorite,
   ]);
 
@@ -378,7 +391,7 @@ export default function Panel() {
           if (outcome && autoCloseAfterPaste) void closePanel();
         });
       }}
-      onCopy={() => void copyClip(item.id)}
+      onCopy={() => void copyAndClose(item.id)}
       onDelete={() => void handlers.onDelete(item)}
       onToggleFavorite={(v) => void handlers.onToggleFavorite(item, v)}
       onContextMenu={(e) => openMenu(e, item)}
@@ -398,7 +411,12 @@ export default function Panel() {
           if (outcome && autoCloseAfterPaste) void closePanel();
         });
       }}
-      onCopy={() => void copyClip(item.id)}
+      onCopy={() => void copyAndClose(item.id)}
+      onPinToScreen={() => {
+        void handlers.onPinToScreen(item).then((ok) => {
+          if (ok) closePanel();
+        });
+      }}
       onDelete={() => void handlers.onDelete(item)}
       onToggleFavorite={(v) => void handlers.onToggleFavorite(item, v)}
       onContextMenu={(e) => openMenu(e, item)}
@@ -428,9 +446,6 @@ export default function Panel() {
             <div className="flex items-center gap-[8px]">
               <Btn size="sm" variant="primary" onClick={() => void refresh()}>
                 重试
-              </Btn>
-              <Btn size="sm" onClick={() => void openMainWindow("history")}>
-                打开历史
               </Btn>
               <Btn size="sm" onClick={() => void openMainWindow("general")}>
                 打开设置
@@ -470,9 +485,6 @@ export default function Panel() {
               )}
               <Btn size="sm" onClick={() => void openMainWindow("general")}>
                 打开设置
-              </Btn>
-              <Btn size="sm" onClick={() => void openMainWindow("history")}>
-                打开历史
               </Btn>
             </div>
           </div>
@@ -588,6 +600,47 @@ export default function Panel() {
         moduleActions={moduleActions}
         onClose={() => setMenu(null)}
         {...handlers}
+        onCopy={(clip) => void copyAndClose(clip.id)}
+        onPinToScreen={(clip) => {
+          void handlers.onPinToScreen(clip).then((ok) => {
+            if (ok) closePanel();
+          });
+        }}
+        onCopyOcr={(clip) => {
+          void handlers.onCopyOcr(clip).then((ok) => {
+            if (ok) closePanel();
+          });
+        }}
+        onTranslate={(clip) => {
+          void handlers.onTranslate(clip).then((ok) => {
+            if (ok) closePanel();
+          });
+        }}
+        onAskAi={(clip) => {
+          void handlers.onAskAi(clip).then((ok) => {
+            if (ok) closePanel();
+          });
+        }}
+        onAirDrop={(clip) => {
+          void handlers.onAirDrop(clip).then((ok) => {
+            if (ok) closePanel();
+          });
+        }}
+        onShareToAlbum={(clip) => {
+          void handlers.onShareToAlbum(clip).then((ok) => {
+            if (ok) closePanel();
+          });
+        }}
+        onPaste={(clip) => {
+          void paste(clip.id).then((outcome) => {
+            if (outcome && autoCloseAfterPaste) void closePanel();
+          });
+        }}
+        onPastePlain={(clip) => {
+          void pastePlain(clip.id).then((outcome) => {
+            if (outcome && autoCloseAfterPaste) void closePanel();
+          });
+        }}
       />
 
       {detailClip && (
@@ -595,8 +648,23 @@ export default function Panel() {
           clip={detailClip}
           onClose={() => setDetailId(null)}
           onCopy={() => {
-            void copyClip(detailClip.id);
+            const id = detailClip.id;
             setDetailId(null);
+            void copyAndClose(id);
+          }}
+          onPinToScreen={() => {
+            const clip = detailClip;
+            setDetailId(null);
+            void handlers.onPinToScreen(clip).then((ok) => {
+              if (ok) closePanel();
+            });
+          }}
+          onCopyOcr={() => {
+            const clip = detailClip;
+            setDetailId(null);
+            void handlers.onCopyOcr(clip).then((ok) => {
+              if (ok) closePanel();
+            });
           }}
           onPaste={() => {
             const id = detailClip.id;

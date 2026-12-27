@@ -13,6 +13,9 @@ pub struct HotkeyConfig {
     /// 弹出语音指令条。
     #[serde(default = "default_voice_cmd_hotkey")]
     pub voice_cmd: String,
+    /// 启动微信样式原生截图（空字符串表示禁用）。
+    #[serde(default = "default_screenshot_hotkey")]
+    pub screenshot: String,
 }
 
 pub(crate) fn default_toggle_hotkey() -> String {
@@ -31,12 +34,18 @@ fn default_voice_cmd_hotkey() -> String {
     "Control+Option+K".to_string()
 }
 
+fn default_screenshot_hotkey() -> String {
+    // 对齐 macOS 微信截图默认快捷键，关掉微信快捷键后零学习成本无缝切换。
+    "Control+Command+A".to_string()
+}
+
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
             toggle: default_toggle_hotkey(),
             stack_paste: default_stack_paste_hotkey(),
             voice_cmd: default_voice_cmd_hotkey(),
+            screenshot: default_screenshot_hotkey(),
         }
     }
 }

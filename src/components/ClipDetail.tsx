@@ -16,18 +16,25 @@ export default function ClipDetail({
   clip,
   onClose,
   onCopy,
+  onCopyOcr,
+  onPinToScreen,
   onPaste,
 }: {
   clip: ClipItemType;
   onClose: () => void;
   onCopy: () => void;
+  onCopyOcr?: () => void;
+  onPinToScreen?: () => void;
   onPaste: () => void;
 }) {
   const html = useMemo(
     () => (clip.content.kind === "text" && clip.content_type === "html" ? sanitizeHtml(clip.content.value) : ""),
     [clip],
   );
-  const text = clip.content.kind === "text" ? clip.content.value : clip.preview;
+  const rawText = clip.content.kind === "text" ? clip.content.value : clip.preview;
+  const text = rawText.startsWith("halo-enc:v1:")
+    ? "该条目已在本地加密存储，点击下方「复制」或「回贴」时自动解密。"
+    : rawText;
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -143,6 +150,16 @@ export default function ClipDetail({
             内容来自剪贴板，已按白名单过滤脚本与外部资源
           </span>
           <div className="ml-auto flex items-center gap-[8px]">
+            {(clip.content.kind === "image" || clip.content.kind === "text") && onPinToScreen && (
+              <Btn size="sm" onClick={onPinToScreen}>
+                贴到屏幕
+              </Btn>
+            )}
+            {clip.content.kind === "image" && onCopyOcr && (
+              <Btn size="sm" onClick={onCopyOcr}>
+                提取文字
+              </Btn>
+            )}
             <Btn size="sm" onClick={onCopy}>
               复制
             </Btn>

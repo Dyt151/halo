@@ -25,17 +25,24 @@ SRC_APP="$ROOT/src-tauri/target/release/bundle/macos/Halo.app"
 DEST_DIR="${HALO_INSTALL_DIR:-/Applications/开源软件}"
 DEST_APP="$DEST_DIR/Halo.app"
 EXT_REL="Contents/PlugIns/HaloFinderExtension.appex"
-IDENTITY="${CODESIGN_IDENTITY:--}"
+if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+    IDENTITY="$CODESIGN_IDENTITY"
+elif security find-identity -p codesigning 2>/dev/null | grep -q '"Halo Local Signer"'; then
+    IDENTITY="Halo Local Signer"
+else
+    IDENTITY="-"
+fi
+echo "==> 签名身份：$IDENTITY"
 APP_BUNDLE_ID="com.halo.desktop"
 EXT_BUNDLE_ID="com.halo.desktop.FinderExtension"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 [ -d "$SRC_APP" ] || {
-    echo "找不到 $SRC_APP，先运行 npx tauri build" >&2
+    echo "找不到 ${SRC_APP}，先运行 npx tauri build" >&2
     exit 1
 }
 
-echo "==> 清掉别处的旧 Halo.app（只留 $DEST_APP）"
+echo "==> 清掉别处的旧 Halo.app（只留 ${DEST_APP}）"
 # 构建产物别让 Spotlight 收进去：没有这个标记，聚焦搜索会把 target 里那份
 # 当成第三个 Halo 列出来（LaunchServices 注销挡不住它，它读的是索引）。
 touch "$ROOT/src-tauri/target/.metadata_never_index"
@@ -67,9 +74,11 @@ rm -rf "$DEST_APP"
 ditto "$SRC_APP" "$DEST_APP"
 
 sign_args=(--force --sign "$IDENTITY")
-if [ "$IDENTITY" != "-" ]; then
-    sign_args+=(--options runtime --timestamp)
-fi
+case "$IDENTITY" in
+    "Developer ID Application:"*)
+        sign_args+=(--options runtime --timestamp)
+        ;;
+esac
 
 echo "==> 重签 Finder 扩展（带沙盒 entitlement）"
 codesign "${sign_args[@]}" \
@@ -104,6 +113,11 @@ fi
 # 光注销挡不住。下次 npx tauri build 会重新打出来（cargo 的编译缓存没动，只是重新打包）。
 "$LSREGISTER" -u "$SRC_APP" 2>/dev/null || true
 rm -rf "$SRC_APP"
+
+if [ -x "$ROOT/src-tauri/prefpane/build.sh" ] || [ -f "$ROOT/src-tauri/prefpane/build.sh" ]; then
+    echo "==> 安装 macOS 系统设置面板（~/Library/PreferencePanes/Halo.prefPane）"
+    CODESIGN_IDENTITY="$IDENTITY" bash "$ROOT/src-tauri/prefpane/build.sh"
+fi
 
 echo "==> 完成"
 echo "退出并重新打开 Halo，Finder 右键菜单即可生效。"

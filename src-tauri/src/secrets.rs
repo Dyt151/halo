@@ -20,6 +20,8 @@ const LEGACY_SERVICE: &str = "ClipBase";
 const ACCOUNT_WEBDAV: &str = "webdav-password";
 /// 端到端加密口令的 account 名（同为敏感信息，一并入钥匙串）。
 const ACCOUNT_PASSPHRASE: &str = "sync-passphrase";
+/// 本地敏感剪贴板加密主密钥（32 字节随机数，base64 存钥匙串）。
+const ACCOUNT_LOCAL_MASTER_KEY: &str = "local-clip-master-key";
 
 /// 写入（覆盖）一条通用密码。
 ///
@@ -146,4 +148,37 @@ pub fn hydrate_sync(sync: &mut SyncConfig) {
             sync.passphrase = pp;
         }
     }
+}
+
+/// 获取（或首次自动生成并写入钥匙串）本地敏感内容加密主密钥（32 字节）。
+///
+/// 进程内缓存一次，避免每次剪贴板读写都拉起 `/usr/bin/security`。
+/// 钥匙串不可用时返回 `None`，调用方应降级为脱敏而不是写明文。
+pub fn local_master_key() -> Option<[u8; 32]> {
+    use base64::Engine;
+    use chacha20poly1305::aead::OsRng;
+    use chacha20poly1305::KeyInit;
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if let Some(encoded) = load(ACCOUNT_LOCAL_MASTER_KEY) {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) {
+                if bytes.len() == 32 {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&bytes);
+                    return Some(key);
+                }
+            }
+        }
+        let generated = chacha20poly1305::ChaCha20Poly1305::generate_key(&mut OsRng);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&generated);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        if let Err(e) = store(ACCOUNT_LOCAL_MASTER_KEY, &encoded) {
+            tracing::warn!("无法把本地加密主密钥存入钥匙串，将降级为脱敏：{e}");
+            return None;
+        }
+        Some(key)
+    })
 }

@@ -212,7 +212,7 @@ fn save_image_png(rgba: Vec<u8>, width: u32, height: u32) -> Result<String, Clip
     }
     name.push_str(".png");
 
-    let dir = crate::storage::files_dir();
+    let dir = crate::core::icloud::active_image_storage_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| ClipError::Operation(format!("create files dir: {e}")))?;
     let path = dir.join(format!("clip_{name}"));

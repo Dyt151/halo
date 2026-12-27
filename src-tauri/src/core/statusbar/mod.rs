@@ -1,7 +1,7 @@
 //! 状态栏面板的系统控制后端。
 //!
 //! 已接入：电池、音量、声音输入、输入法（第一批）与网络、蓝牙（第二批）。
-//! VPN 与私有能力（AirPods 降噪、充电上限、iPhone 电量）只在 [`future`]
+//! 私有能力（AirPods 降噪、充电上限、iPhone 电量）只在 [`future`]
 //! 里留接口，不实现。
 
 pub mod future;
@@ -33,7 +33,7 @@ use serde::Serialize;
 static MENU_BAR_DARK: AtomicU8 = AtomicU8::new(0);
 
 /// 系统强调色缓存（0xRRGGBB），默认 macOS 蓝。
-static SYSTEM_ACCENT: AtomicU32 = AtomicU32::new(0x007A_FF);
+static SYSTEM_ACCENT: AtomicU32 = AtomicU32::new(0x0000_7AFF);
 
 /// 一个音频设备（输出或输入）。
 #[derive(Debug, Clone, Serialize)]
@@ -311,241 +311,6 @@ impl WifiScan {
     }
 }
 
-/// 代理（VPN）详情页里的一个策略组（Clash `/proxies` 的一项）。
-#[derive(Debug, Clone, Serialize)]
-pub struct ProxyGroup {
-    pub name: String,
-    /// `select` / `url-test` / `fallback` / `load-balance`…
-    pub kind: String,
-    pub current: Option<String>,
-    /// Clash 的 `hidden`：策略组本身不在菜单里出现。
-    pub hidden: bool,
-    /// 组自己的最近一次延迟（毫秒），来自 `/proxies` 的 `history`。
-    pub delay: Option<u32>,
-    pub nodes: Vec<ProxyNode>,
-}
-
-/// 策略组里的一个成员。信息行（「剩余流量…」）也是成员，由前端按名字区分画法。
-#[derive(Debug, Clone, Serialize)]
-pub struct ProxyNode {
-    pub name: String,
-    pub kind: String,
-    pub delay: Option<u32>,
-}
-
-/// 代理详情页一次读数。
-///
-/// `source` 决定页面能给到什么：`clash` 有控制口（模式/节点/延迟全能控），
-/// `probe` 只探到端口（只能开关接管），`none` 什么都没找到（`available=false`，
-/// 整行不显示）。核心已退但系统代理还挂着时是 `available=true` + `none`：
-/// 这种「失效的接管」必须留在页面上，否则用户没法把它关掉。
-#[derive(Debug, Clone, Serialize)]
-pub struct ProxyPage {
-    pub available: bool,
-    pub source: String,
-    /// mixed-port 能连上 = 核心在跑。
-    pub core_running: bool,
-    pub mixed_port: u16,
-    /// 实际控制口地址（`127.0.0.1:9097`）；没有则空串。
-    pub controller: String,
-    /// 系统代理三样里有没有任一项开着且指向本机。
-    pub takeover: bool,
-    pub takeover_web: bool,
-    pub takeover_https: bool,
-    pub takeover_socks: bool,
-    /// 系统代理实际指向的本机端口；没接管时 0。核心换过端口后它和 `mixed_port` 可以不同。
-    pub proxy_port: u16,
-    /// `proxy_port` 上有没有人听。接管开着而这里是 `false`，网页就打不开——
-    /// 判定只看系统代理实际指向的端口，不看配置里的混合端口。
-    pub takeover_alive: bool,
-    /// `networksetup` 用的网络服务名（如 `Wi-Fi`）；空串 = 认不出当前服务。
-    pub service: String,
-    pub mode: Option<String>,
-    pub groups: Vec<ProxyGroup>,
-    /// 虚拟网卡（TUN）状态：只读，第一版不给开关。
-    pub tun_enabled: Option<bool>,
-    pub up_bps: Option<u64>,
-    pub down_bps: Option<u64>,
-    /// `proxy` = 代理流量（控制口），`interface` = 本机网卡计数。
-    pub speed_scope: String,
-    pub test_url: String,
-    /// 可直接展示的中文说明；正常时为空串。绝不包含订阅密钥。
-    pub message: String,
-}
-
-impl ProxyPage {
-    pub fn unavailable() -> Self {
-        Self {
-            available: false,
-            source: "none".to_string(),
-            core_running: false,
-            mixed_port: 0,
-            controller: String::new(),
-            takeover: false,
-            takeover_web: false,
-            takeover_https: false,
-            takeover_socks: false,
-            proxy_port: 0,
-            takeover_alive: false,
-            service: String::new(),
-            mode: None,
-            groups: Vec::new(),
-            tun_enabled: None,
-            up_bps: None,
-            down_bps: None,
-            speed_scope: "interface".to_string(),
-            test_url: String::new(),
-            message: String::new(),
-        }
-    }
-}
-
-/// 网速轮询：面板可见时每两秒一次，只做一次读数与差值。
-#[derive(Debug, Clone, Serialize)]
-pub struct ProxySpeed {
-    pub up_bps: Option<u64>,
-    pub down_bps: Option<u64>,
-    pub speed_scope: String,
-}
-
-impl ProxySpeed {
-    pub fn unavailable() -> Self {
-        Self {
-            up_bps: None,
-            down_bps: None,
-            speed_scope: "interface".to_string(),
-        }
-    }
-}
-
-/// 代理写操作的结果。`code`：`ok` / `failed` / `unsupported`。
-#[derive(Debug, Clone, Serialize)]
-pub struct ProxyOutcome {
-    pub code: String,
-    pub message: String,
-}
-
-impl ProxyOutcome {
-    pub fn ok() -> Self {
-        Self {
-            code: "ok".to_string(),
-            message: String::new(),
-        }
-    }
-
-    pub fn failed(message: impl Into<String>) -> Self {
-        Self {
-            code: "failed".to_string(),
-            message: message.into(),
-        }
-    }
-
-    /// 平台不支持：前端按提示处理，不当成一次操作失败。
-    pub fn unsupported() -> Self {
-        Self {
-            code: "unsupported".to_string(),
-            message: "系统控制仅支持 macOS".to_string(),
-        }
-    }
-}
-
-/// 自动换节点配置（存 `~/.halo/autoswitch.json`，路由器密钥另存钥匙串）。
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-pub struct AutoSwitchConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// 路由器 OpenClash 里承载主流量的 Selector 组名。
-    #[serde(default = "default_autoswitch_group")]
-    pub router_group: String,
-    /// 本机 FlClash 里承载主流量的 Selector 组名。
-    #[serde(default = "default_autoswitch_group")]
-    pub local_group: String,
-    /// 低于这个速度（KB/s）算不达标。
-    #[serde(default = "default_autoswitch_min_speed")]
-    pub min_speed_kbps: u32,
-    /// 巡检间隔（秒）。
-    #[serde(default = "default_autoswitch_interval")]
-    pub probe_interval_secs: u32,
-    /// 每天最多自动切换次数（防 IP 频繁变化）。
-    #[serde(default = "default_autoswitch_cap")]
-    pub daily_cap: u32,
-    /// 只读标记：钥匙串里是否已存路由器 API 密钥。
-    #[serde(default)]
-    pub has_router_secret: bool,
-}
-
-fn default_autoswitch_group() -> String {
-    "良心云".to_string()
-}
-
-fn default_autoswitch_min_speed() -> u32 {
-    300
-}
-
-fn default_autoswitch_interval() -> u32 {
-    30
-}
-
-fn default_autoswitch_cap() -> u32 {
-    12
-}
-
-impl Default for AutoSwitchConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            router_group: default_autoswitch_group(),
-            local_group: default_autoswitch_group(),
-            min_speed_kbps: default_autoswitch_min_speed(),
-            probe_interval_secs: default_autoswitch_interval(),
-            daily_cap: default_autoswitch_cap(),
-            has_router_secret: false,
-        }
-    }
-}
-
-/// 自动换节点的一次读数（前端卡片直接渲染）。
-#[derive(Debug, Clone, Serialize)]
-pub struct AutoSwitchState {
-    pub config: AutoSwitchConfig,
-    /// `router` / `local` / `none`。
-    pub backend: String,
-    pub backend_label: String,
-    pub current_node: String,
-    pub last_speed_kbps: Option<u32>,
-    /// Unix 秒；下同。
-    pub last_probe_at: Option<u64>,
-    pub last_switch_at: Option<u64>,
-    pub last_switch_from: String,
-    pub last_switch_to: String,
-    pub switches_today: u32,
-    pub consecutive_bad: u32,
-    /// 可直接展示的中文一句话。
-    pub status: String,
-    /// 最近 20 条决策日志（新→旧）。
-    pub log: Vec<String>,
-}
-
-impl AutoSwitchState {
-    pub fn unavailable() -> Self {
-        Self {
-            config: AutoSwitchConfig::default(),
-            backend: "none".to_string(),
-            backend_label: "系统控制仅支持 macOS".to_string(),
-            current_node: String::new(),
-            last_speed_kbps: None,
-            last_probe_at: None,
-            last_switch_at: None,
-            last_switch_from: String::new(),
-            last_switch_to: String::new(),
-            switches_today: 0,
-            consecutive_bad: 0,
-            status: String::new(),
-            log: Vec::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct BluetoothDevice {
     pub name: String,
@@ -608,22 +373,6 @@ impl AudioScope {
     }
 }
 
-/// 菜单栏图标上的代理（VPN）状态。
-///
-/// 值来自缓存而不是现读：判定接管要问 `networksetup`（三个子进程），而图标每两秒
-/// 就重画一次。缓存由代理页读数、接管写入和一个只看端口的观察线程一起维护。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-pub enum ProxyBar {
-    /// 还没读过（开机后没打开过代理页）。图标不提代理。
-    #[default]
-    Unknown,
-    /// 读过，且系统代理没开。这是默认状态，也不必占提示语。
-    Off,
-    On,
-    /// 接管还挂着，但那个端口上已经没有核心了：提示用户去关掉，否则网页打不开。
-    Stale,
-}
-
 /// 菜单栏图标专用的轻量读数。
 ///
 /// 图标每两秒重画一次，所以这里**不能**走 [`snapshot`]：蓝牙的设备清单靠
@@ -637,7 +386,6 @@ pub struct GlyphState {
     pub bluetooth_available: bool,
     pub bluetooth_powered: bool,
     pub audio_output: AudioDeviceState,
-    pub proxy: ProxyBar,
 }
 
 impl GlyphState {
@@ -649,7 +397,6 @@ impl GlyphState {
             bluetooth_available: false,
             bluetooth_powered: false,
             audio_output: AudioDeviceState::unavailable(),
-            proxy: ProxyBar::default(),
         }
     }
 }
@@ -660,6 +407,16 @@ mod spec;
 
 pub use api::*;
 pub use spec::*;
+
+#[cfg(target_os = "macos")]
+pub fn keep_awake_state() -> macos::caffeinate::KeepAwakeState {
+    macos::caffeinate::state()
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_keep_awake(minutes: i32) -> Result<macos::caffeinate::KeepAwakeState, String> {
+    macos::caffeinate::set_minutes(minutes)
+}
 
 #[cfg(test)]
 mod tests;

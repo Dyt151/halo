@@ -310,8 +310,6 @@ pub fn paint(
     readback(&mut ctx)
 }
 
-/// 扫光：尾部渐变（裁剪在环形描边的轮廓里）、头部亮点、心跳光晕。
-
 fn readback(ctx: &mut CGContext) -> Vec<u8> {
     let src = ctx.data().to_vec();
     let mut out = vec![0u8; IMAGE_SIZE * IMAGE_SIZE * 4];

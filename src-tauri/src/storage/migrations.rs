@@ -114,5 +114,39 @@ pub fn migrations() -> Migrations<'static> {
         ),
         // v6：快捷回复功能下线（自用不需要），回收两张表。
         M::up("DROP TABLE replies; DROP TABLE reply_groups;"),
+        // v7：clips_fts 切到 trigram 分词器并重建索引，支持中文与英文任意子串检索。
+        M::up(
+            r#"
+            DROP TRIGGER IF EXISTS clips_ai;
+            DROP TRIGGER IF EXISTS clips_ad;
+            DROP TRIGGER IF EXISTS clips_au;
+            DROP TABLE IF EXISTS clips_fts;
+
+            CREATE VIRTUAL TABLE clips_fts USING fts5(
+                preview,
+                search_text,
+                content='clips',
+                content_rowid='id',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER clips_ai AFTER INSERT ON clips BEGIN
+                INSERT INTO clips_fts(rowid, preview, search_text)
+                VALUES (new.id, new.preview, new.search_text);
+            END;
+            CREATE TRIGGER clips_ad AFTER DELETE ON clips BEGIN
+                INSERT INTO clips_fts(clips_fts, rowid, preview, search_text)
+                VALUES ('delete', old.id, old.preview, old.search_text);
+            END;
+            CREATE TRIGGER clips_au AFTER UPDATE ON clips BEGIN
+                INSERT INTO clips_fts(clips_fts, rowid, preview, search_text)
+                VALUES ('delete', old.id, old.preview, old.search_text);
+                INSERT INTO clips_fts(rowid, preview, search_text)
+                VALUES (new.id, new.preview, new.search_text);
+            END;
+
+            INSERT INTO clips_fts(clips_fts) VALUES('rebuild');
+            "#,
+        ),
     ])
 }
