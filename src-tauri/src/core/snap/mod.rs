@@ -274,9 +274,11 @@ pub fn stop() {
 
 // ── 供原生 Objective-C 回调的 C ABI 桥 ──────────────────────────────────
 
+/// # Safety
+/// 调用方必须保证非空的 `path_utf8` 为有效的以 NUL 结尾的 C 字符串。
 #[cfg(target_os = "macos")]
 #[no_mangle]
-pub extern "C" fn halo_native_pin_image_file(
+pub unsafe extern "C" fn halo_native_pin_image_file(
     path_utf8: *const std::os::raw::c_char,
     width: u32,
     height: u32,
@@ -307,9 +309,11 @@ pub extern "C" fn halo_native_pin_image_file(
     }
 }
 
+/// # Safety
+/// 调用方必须保证非空的 `text_utf8` 为有效的以 NUL 结尾的 C 字符串。
 #[cfg(target_os = "macos")]
 #[no_mangle]
-pub extern "C" fn halo_native_pin_text(text_utf8: *const std::os::raw::c_char) {
+pub unsafe extern "C" fn halo_native_pin_text(text_utf8: *const std::os::raw::c_char) {
     if text_utf8.is_null() {
         return;
     }
@@ -334,9 +338,11 @@ pub extern "C" fn halo_native_pin_text(text_utf8: *const std::os::raw::c_char) {
     }
 }
 
+/// # Safety
+/// 调用方必须保证非空的 `title_utf8` 与 `body_utf8` 为有效的以 NUL 结尾的 C 字符串。
 #[cfg(target_os = "macos")]
 #[no_mangle]
-pub extern "C" fn halo_native_notify(
+pub unsafe extern "C" fn halo_native_notify(
     title_utf8: *const std::os::raw::c_char,
     body_utf8: *const std::os::raw::c_char,
 ) {
@@ -357,9 +363,11 @@ pub extern "C" fn halo_native_notify(
     crate::core::services::notify(&title, &body);
 }
 
+/// # Safety
+/// 调用方必须保证非空的 `msg_utf8` 为有效的以 NUL 结尾的 C 字符串。
 #[cfg(target_os = "macos")]
 #[no_mangle]
-pub extern "C" fn halo_native_log(msg_utf8: *const std::os::raw::c_char) {
+pub unsafe extern "C" fn halo_native_log(msg_utf8: *const std::os::raw::c_char) {
     if msg_utf8.is_null() {
         return;
     }
