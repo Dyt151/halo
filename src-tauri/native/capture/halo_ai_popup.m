@@ -660,26 +660,43 @@ static BOOL HaloTextIsMostlyChinese(NSString *text) {
 
 // ── C ABI 门面 ───────────────────────────────────────────────────────────
 
+static BOOL HaloIsTempAIShotInPins(NSString *path) {
+    if (path.length == 0) return NO;
+    NSString *stdPath = [path stringByStandardizingPath];
+    if (![stdPath.lastPathComponent hasPrefix:@"ai_shot_"]) return NO;
+    NSString *pinsDir = [[NSHomeDirectory() stringByAppendingPathComponent:@".halo/pins"] stringByStandardizingPath];
+    NSString *parent = [stdPath stringByDeletingLastPathComponent];
+    return [parent isEqualToString:pinsDir];
+}
+
 void halo_ai_popup_ask(const char *title_utf8, const char *prompt_utf8, double x, double y) {
     (void)title_utf8; (void)x; (void)y;
     if (!prompt_utf8 || prompt_utf8[0] == '\0') return;
-    NSString *prompt = [NSString stringWithUTF8String:prompt_utf8];
-    GMiniDispatch(prompt, nil);
+    @autoreleasepool {
+        NSString *prompt = [NSString stringWithUTF8String:prompt_utf8];
+        if (prompt.length == 0) return;
+        GMiniDispatch(prompt, nil);
+    }
 }
 
 void halo_ai_popup_ask_image(const char *png_path_utf8, const char *prompt_utf8) {
     if (!png_path_utf8 || png_path_utf8[0] == '\0') return;
-    NSString *path = [NSString stringWithUTF8String:png_path_utf8];
-    NSData *png = [NSData dataWithContentsOfFile:path];
-    // 清理截图临时文件（pins/ai_shot_*.png），避免长期堆积占用磁盘
-    if ([path.lastPathComponent hasPrefix:@"ai_shot_"]) {
-        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:png_path_utf8];
+        if (path.length == 0) return;
+        NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0')
+            ? ([NSString stringWithUTF8String:prompt_utf8] ?: @"请帮我解读这张截图里的内容：")
+            : @"请帮我解读这张截图里的内容：";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *png = [NSData dataWithContentsOfFile:path];
+            // 仅清理 Halo 自己落在 ~/.halo/pins/ai_shot_*.png 里的截图临时文件，绝不误删用户任意同名文件
+            if (HaloIsTempAIShotInPins(path)) {
+                [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+            }
+            if (png.length == 0) return;
+            GMiniDispatch(prompt, png);
+        });
     }
-    if (png.length == 0) return;
-    NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0')
-        ? [NSString stringWithUTF8String:prompt_utf8]
-        : @"请帮我解读这张截图里的内容：";
-    GMiniDispatch(prompt, png);
 }
 
 bool halo_apple_translate_show_avoiding(const char *text_utf8, double x, double min_y, double max_y) {

@@ -271,10 +271,13 @@ export default function Panel() {
             // 搜索防抖（250ms）还没落地就按了回车：先让这次查询真的发出去。
             // 否则贴到的是上一个关键词的结果 —— 用户眼里「打了 abc 却贴出 ab 的第一条」。
             await flushSearch();
-            // 查询后列表已更新，序号要从最新状态取，不能读本次渲染的闭包值。
-            const latest = useClipStore.getState().items[0];
-            if (!latest) return;
-            const outcome = await (action.plain ? pastePlain(latest.id) : paste(latest.id));
+            // 优先粘贴用户用 ↑/↓ 明确高亮的那条；若刚改完关键词该条目已不在结果里，再回落到第一条。
+            const latestItems = useClipStore.getState().items;
+            const target =
+              (selectedId !== null ? latestItems.find((i) => i.id === selectedId) : undefined) ??
+              latestItems[0];
+            if (!target) return;
+            const outcome = await (action.plain ? pastePlain(target.id) : paste(target.id));
             if (outcome && autoCloseAfterPaste) void closePanel();
           })();
           return;

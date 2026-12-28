@@ -198,14 +198,11 @@ impl PasteService {
         Ok(content)
     }
 
-    /// 写剪贴板的唯一入口：先向监控器登记指纹，再真正写。
-    ///
-    /// 顺序不能颠倒——写入会让 `changeCount` 立刻 +1，若先写后登记，
-    /// 快速轮询（最低 100ms）可能已经抢在登记前把回声当作新内容抓走。
+    /// 写剪贴板的唯一入口：持轮询锁登记自写、写入剪贴板并推进 `changeCount`，
+    /// 彻底避免图片路径哈希差异与快速轮询导致的回声重复入库。
     fn write_port(&self, content: &ClipContent) -> CommandResult<()> {
-        self.monitor.mark_self_write(content);
-        self.port
-            .write(content)
+        self.monitor
+            .write_without_echo(self.port.as_ref(), content)
             .map_err(|e| AppError::with_details(1002, "写入剪贴板失败", e.to_string()))
     }
 }
@@ -257,12 +254,14 @@ fn trigger_paste() -> Result<(), String> {
 fn restore_frontmost_app() {
     use objc2::msg_send;
     use objc2::runtime::{AnyObject, Bool};
+    use objc2_foundation::NSAutoreleasePool;
 
     let pid = crate::window::pre_active_app_pid();
     if pid <= 0 {
         return;
     }
     unsafe {
+        let _pool = NSAutoreleasePool::new();
         // `runningApplicationWithProcessIdentifier:` 是 NSRunningApplication 的类方法：
         // 发给 NSWorkspace 实例会撞 objc2 的选择子校验并直接 abort（见 window.rs 同名函数）。
         let app: *mut AnyObject = msg_send![

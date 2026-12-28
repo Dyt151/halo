@@ -836,49 +836,83 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
 
 // ── C ABI 门面 ───────────────────────────────────────────────────────────
 
+static BOOL HaloSelIsTempAIShotInPins(NSString *path) {
+    if (path.length == 0) return NO;
+    NSString *stdPath = [path stringByStandardizingPath];
+    if (![stdPath.lastPathComponent hasPrefix:@"ai_shot_"]) return NO;
+    NSString *pinsDir = [[NSHomeDirectory() stringByAppendingPathComponent:@".halo/pins"] stringByStandardizingPath];
+    return [[stdPath stringByDeletingLastPathComponent] isEqualToString:pinsDir];
+}
+
 void halo_selection_bar_set_enabled(bool enabled, const char *target_utf8) {
-    NSString *target = (target_utf8 && target_utf8[0] != '\0') ? [NSString stringWithUTF8String:target_utf8] : @"siri";
-    dispatch_block_t work = ^{
-        [[HaloSelectionBarController shared] setEnabled:enabled ? YES : NO target:target];
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *target = (target_utf8 && target_utf8[0] != '\0')
+            ? [NSString stringWithUTF8String:target_utf8]
+            : nil;
+        dispatch_block_t work = ^{
+            NSString *resolved = (target.length > 0) ? target : (gAITarget ?: @"gemini");
+            [[HaloSelectionBarController shared] setEnabled:enabled ? YES : NO target:resolved];
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void halo_selection_bar_set_suppressed(bool suppressed) {
-    dispatch_block_t work = ^{
-        [[HaloSelectionBarController shared] setSuppressed:suppressed ? YES : NO];
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        dispatch_block_t work = ^{
+            [[HaloSelectionBarController shared] setSuppressed:suppressed ? YES : NO];
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void halo_selection_bar_stop(void) {
-    dispatch_block_t work = ^{
-        [[HaloSelectionBarController shared] stop];
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        dispatch_block_t work = ^{
+            [[HaloSelectionBarController shared] stop];
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void halo_ai_send_image_path(const char *path_utf8, const char *prompt_utf8) {
     if (!path_utf8 || path_utf8[0] == '\0') return;
-    NSString *path = [NSString stringWithUTF8String:path_utf8];
-    NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0') ? [NSString stringWithUTF8String:prompt_utf8] : @"请帮我解读这张截图里的内容：";
-    dispatch_block_t work = ^{
-        // Gemini 模式：直接唤出 Gemini 原生迷你对话小屏并附上原图（支持真实看图，不强转文字）
-        if ([gAITarget isEqualToString:@"gemini"]) {
-            halo_ai_popup_ask_image(path.UTF8String, prompt.UTF8String);
-            return;
-        }
-        NSData *png = [NSData dataWithContentsOfFile:path];
-        if ([path.lastPathComponent hasPrefix:@"ai_shot_"]) {
-            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        }
-        if (png.length > 0) {
-            HaloDispatchToAI(prompt, png);
-        }
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:path_utf8];
+        if (path.length == 0) return;
+        NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0')
+            ? ([NSString stringWithUTF8String:prompt_utf8] ?: @"请帮我解读这张截图里的内容：")
+            : @"请帮我解读这张截图里的内容：";
+        dispatch_block_t work = ^{
+            // Gemini 模式：直接唤出 Gemini 原生迷你对话小屏并附上原图（支持真实看图，不强转文字）
+            if ([gAITarget isEqualToString:@"gemini"]) {
+                halo_ai_popup_ask_image(path.UTF8String, prompt.UTF8String);
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSData *raw = [NSData dataWithContentsOfFile:path];
+                if (HaloSelIsTempAIShotInPins(path)) {
+                    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+                }
+                if (raw.length == 0) return;
+                // 统一转为 PNG 字节，避免把 JPEG/HEIC/WebP 原始字节错标成 NSPasteboardTypePNG
+                NSData *png = raw;
+                NSImage *img = [[NSImage alloc] initWithData:raw];
+                if (img) {
+                    NSData *tiff = [img TIFFRepresentation];
+                    NSBitmapImageRep *rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+                    NSData *encoded = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    if (encoded.length > 0) png = encoded;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    HaloDispatchToAI(prompt, png);
+                });
+            });
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }

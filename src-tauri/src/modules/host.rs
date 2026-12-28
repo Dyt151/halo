@@ -271,7 +271,7 @@ impl ModuleHost {
         Ok(())
     }
 
-    /// 启用模块：校验授权子集 → 落库 → 门控授权 → 启动实例。
+    /// 启用模块：校验授权子集 → 停止旧实例 → 启动新实例 → 落库并授权（失败不留脏状态）。
     pub async fn enable(&self, id: &ModuleId, grants: Vec<Capability>) -> CommandResult<()> {
         let manifest = self.load_installed_manifest(id)?;
 
@@ -286,15 +286,10 @@ impl ModuleHost {
             }
         }
 
-        let grants_json = serde_json::to_string(&grants)?;
-        {
-            let conn = self.db.lock_ok();
-            conn.execute(
-                "UPDATE modules SET enabled = 1, grants = ?1 WHERE id = ?2",
-                params![grants_json, id],
-            )?;
+        // 若此前已有运行中实例，先停止再重启，避免遗留孤儿 sidecar 进程。
+        if let Some(old) = self.instances.lock_ok().remove(id) {
+            let _ = old.stop();
         }
-        self.gate.grant(id, &grants);
 
         let instance = Arc::new(ModuleInstance::new(id.clone(), grants.clone()));
 
@@ -313,13 +308,33 @@ impl ModuleHost {
             ModuleRuntime::Wasm => instance.set_handle(InstanceHandle::Wasm),
         }
 
+        self.gate.grant(id, &grants);
+
         let ctx = ModuleContext {
             module_dir: self.module_dir(id)?,
             bus: self.bus.clone(),
             sender: ModuleSender::new(id.clone(), self.bus.clone(), self.gate.clone()),
             grants: Arc::from(grants.clone()),
         };
-        instance.start(ctx)?;
+        if let Err(err) = instance.start(ctx) {
+            let _ = instance.stop();
+            self.gate.revoke(id);
+            return Err(err);
+        }
+
+        let grants_json = serde_json::to_string(&grants)?;
+        let db_res = {
+            let conn = self.db.lock_ok();
+            conn.execute(
+                "UPDATE modules SET enabled = 1, grants = ?1 WHERE id = ?2",
+                params![grants_json, id],
+            )
+        };
+        if let Err(err) = db_res {
+            let _ = instance.stop();
+            self.gate.revoke(id);
+            return Err(err.into());
+        }
 
         // 心跳监测：进程退出 → 标记 Crashed 并广播（不阻断核心）。
         if manifest.runtime == ModuleRuntime::Sidecar {
@@ -344,6 +359,14 @@ impl ModuleHost {
 
         self.instances.lock_ok().insert(id.clone(), instance);
         Ok(())
+    }
+
+    /// 退出前停止全部运行中的模块实例，避免遗留孤儿 sidecar 子进程。
+    pub fn stop_all(&self) {
+        let all: Vec<_> = self.instances.lock_ok().drain().collect();
+        for (_, instance) in all {
+            let _ = instance.stop();
+        }
     }
 
     /// 禁用模块：停止实例 → 落库 → 撤销授权。
@@ -540,16 +563,22 @@ impl ModuleHost {
     }
 }
 
-/// 递归复制目录（安装模块包用）。
+/// 递归复制目录（安装模块包用），严格拒绝任何符号链接以防宿主机敏感文件被物化进模块目录。
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("模块包不允许包含符号链接: {}", entry.path().display()),
+            ));
+        }
         let target = dst.join(entry.file_name());
         if file_type.is_dir() {
             copy_dir_all(&entry.path(), &target)?;
-        } else {
+        } else if file_type.is_file() {
             std::fs::copy(entry.path(), target)?;
         }
     }
@@ -643,6 +672,28 @@ mod tests {
         host.install(&pkg).expect("原地安装应当成功");
         assert!(pkg.join("module.json").exists(), "源目录被删掉了");
         assert_eq!(host.list().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_symlinks_in_module_package() {
+        use std::os::unix::fs::symlink;
+
+        let root = scratch("symlink");
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+
+        let pkg = root.join("incoming-pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("module.json"), manifest_json("com.halo.evil")).unwrap();
+        symlink(&secret, pkg.join("leak.txt")).unwrap();
+
+        let (host, modules_dir) = host_at(&root);
+        let err = host.install(&pkg).expect_err("必须拒绝含符号链接的模块包");
+        assert!(err.details.unwrap_or_default().contains("符号链接"));
+        assert!(!modules_dir.join("com.halo.evil").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

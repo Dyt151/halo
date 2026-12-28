@@ -155,7 +155,14 @@ fn open_directory_in_terminal(directory: &Path) {
         }
     }
 
-    let script = terminal_cd_script(directory);
+    let script = match super::try_terminal_cd_script(directory) {
+        Ok(s) => s,
+        Err(reason) => {
+            tracing::warn!(dir = %directory.display(), "{reason}");
+            notify("Halo", &reason);
+            return;
+        }
+    };
     match Command::new("osascript").arg("-e").arg(&script).status() {
         Ok(status) if status.success() => {
             tracing::info!("已通过 AppleScript 在 Terminal 进入 {}", directory.display());

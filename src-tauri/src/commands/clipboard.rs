@@ -263,7 +263,9 @@ pub fn pin_ask_ai(window: tauri::WebviewWindow) -> CommandResult<()> {
 #[tauri::command]
 pub async fn translate_clip(state: State<'_, AppState>, id: i64) -> CommandResult<bool> {
     let item = state.history.get(id)?;
-    let text = match item.content {
+    let content = crate::core::sensitivity::decrypt_content(&item.content)
+        .map_err(|msg| AppError::new(1005, msg))?;
+    let text = match content {
         ClipContent::Text(s) => s.trim().to_string(),
         ClipContent::Html(h) => ClipContent::Html(h).search_text().trim().to_string(),
         ClipContent::Image { path, .. } => {
@@ -296,7 +298,9 @@ pub async fn translate_clip(state: State<'_, AppState>, id: i64) -> CommandResul
 #[tauri::command]
 pub fn ask_ai_clip(state: State<'_, AppState>, id: i64) -> CommandResult<()> {
     let item = state.history.get(id)?;
-    match item.content {
+    let content = crate::core::sensitivity::decrypt_content(&item.content)
+        .map_err(|msg| AppError::new(1005, msg))?;
+    match content {
         ClipContent::Image { path, .. } => {
             if path.is_empty() || !std::path::Path::new(&path).exists() {
                 return Err(AppError::new(1005, "图片原文件不存在"));

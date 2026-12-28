@@ -82,7 +82,8 @@ void halo_icloud_watch_start(const char *inbox_dir_utf8, const char *sync_dir_ut
             FSEventStreamContext ctx = {0, NULL, NULL, NULL, NULL};
             FSEventStreamCreateFlags flags = kFSEventStreamCreateFlagUseCFTypes
                 | kFSEventStreamCreateFlagFileEvents
-                | kFSEventStreamCreateFlagNoDefer;
+                | kFSEventStreamCreateFlagNoDefer
+                | kFSEventStreamCreateFlagIgnoreSelf;
 
             FSEventStreamRef stream = FSEventStreamCreate(
                 kCFAllocatorDefault,

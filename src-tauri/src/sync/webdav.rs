@@ -47,7 +47,7 @@ pub fn valid_remote_file(raw: &str) -> bool {
         return false;
     }
     if s.chars()
-        .any(|c| c.is_control() || matches!(c, '?' | '#'))
+        .any(|c| c.is_control() || matches!(c, '?' | '#' | '%'))
     {
         return false;
     }

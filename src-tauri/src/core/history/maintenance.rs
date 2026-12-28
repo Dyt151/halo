@@ -203,57 +203,57 @@ impl HistoryService {
         };
         let mut removed_paths: Vec<String> = Vec::new();
 
-        // 时间限制（TTL）：淘汰超过 N 天的未置顶条目（0 表示无限制）。
+        // 时间限制（TTL）：淘汰超过 N 天的未置顶且未收藏条目（0 表示无限制）。
         if cfg.history_ttl_days > 0 {
             let cutoff = now_ms() - (cfg.history_ttl_days as i64) * 86_400_000;
             collect_image_paths_where(
                 conn,
-                "SELECT content FROM clips WHERE pinned = 0 AND created_at < ?1 \
+                "SELECT content FROM clips WHERE pinned = 0 AND favorite = 0 AND created_at < ?1 \
                  AND content_type = 'image'",
                 params![cutoff],
                 &mut removed_paths,
             )?;
             conn.execute(
-                "DELETE FROM clips WHERE pinned = 0 AND created_at < ?1",
+                "DELETE FROM clips WHERE pinned = 0 AND favorite = 0 AND created_at < ?1",
                 params![cutoff],
             )?;
         }
 
         collect_image_paths_where(
             conn,
-            "SELECT content FROM clips WHERE pinned = 0 AND content_type = 'image' \
-             AND id NOT IN (SELECT id FROM clips ORDER BY pinned DESC, created_at DESC LIMIT ?1)",
+            "SELECT content FROM clips WHERE pinned = 0 AND favorite = 0 AND content_type = 'image' \
+             AND id NOT IN (SELECT id FROM clips ORDER BY pinned DESC, favorite DESC, created_at DESC LIMIT ?1)",
             params![max_items as i64],
             &mut removed_paths,
         )?;
         conn.execute(
-            "DELETE FROM clips WHERE pinned = 0 AND id NOT IN (
-                SELECT id FROM clips ORDER BY pinned DESC, created_at DESC LIMIT ?1
+            "DELETE FROM clips WHERE pinned = 0 AND favorite = 0 AND id NOT IN (
+                SELECT id FROM clips ORDER BY pinned DESC, favorite DESC, created_at DESC LIMIT ?1
             )",
             params![max_items as i64],
         )?;
 
-        // 总字节数超限则循环删除最旧未置顶项（全部置顶时停止）。
+        // 总字节数超限则循环删除最旧的未置顶且未收藏项（全部置顶/收藏时停止）。
         for _ in 0..max_items {
             let total: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM clips",
+                "SELECT COALESCE(SUM(MAX(size_bytes, 0)), 0) FROM clips",
                 [],
                 |r| r.get(0),
             )?;
-            if (total as u64) <= max_bytes {
+            if (total.max(0) as u64) <= max_bytes {
                 break;
             }
             collect_image_paths_where(
                 conn,
                 "SELECT content FROM clips WHERE content_type = 'image' AND id = (
-                    SELECT id FROM clips WHERE pinned = 0 ORDER BY created_at ASC LIMIT 1
+                    SELECT id FROM clips WHERE pinned = 0 AND favorite = 0 ORDER BY created_at ASC LIMIT 1
                 )",
                 params![],
                 &mut removed_paths,
             )?;
             let deleted = conn.execute(
                 "DELETE FROM clips WHERE id = (
-                    SELECT id FROM clips WHERE pinned = 0 ORDER BY created_at ASC LIMIT 1
+                    SELECT id FROM clips WHERE pinned = 0 AND favorite = 0 ORDER BY created_at ASC LIMIT 1
                 )",
                 [],
             )?;
@@ -303,11 +303,26 @@ pub(super) fn collect_image_paths_where(
     Ok(())
 }
 
-/// 判断路径是否允许由本机历史淘汰逻辑删除：
-/// 凡位于 iCloud 散件库原图目录（`vault/files/`）内的文件，一概交由 `icloud` 按 30 天 + 收藏永久规则管理，
-/// 本机容量淘汰绝不越界删除云盘原图。
-fn is_local_deletable_image(path: &str) -> bool {
-    !crate::core::icloud::is_vault_file_path(std::path::Path::new(path))
+/// 判断路径是否允许由本机历史淘汰 / 清空逻辑删除：
+/// 仅允许删除严格位于 `~/.halo/data/files/` 目录内的常规文件（拒绝外部路径、符号链接穿越与 iCloud 原图）。
+pub(super) fn is_local_deletable_image(path: &str) -> bool {
+    let target = std::path::Path::new(path);
+    if crate::core::icloud::is_vault_file_path(target) {
+        return false;
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let files_dir = crate::storage::files_dir();
+    let files_dir_real = std::fs::canonicalize(&files_dir).unwrap_or(files_dir);
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    let parent_real = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    parent_real.starts_with(&files_dir_real) && target.starts_with(&parent)
 }
 
 /// 检查数据库里是否存在指向 `~/.halo/data/files/` 但磁盘文件已缺失的图片行。

@@ -186,14 +186,25 @@ impl HistoryService {
 
     /// 返回全部条目（同步快照用）。
     pub fn all(&self) -> CommandResult<Vec<ClipItem>> {
-        self.query(HistoryQuery {
-            keyword: None,
-            content_type: None,
-            pinned_only: false,
-            favorite_only: false,
-            tag: None,
-            limit: 100_000,
-            offset: 0,
-        })
+        // 不能走 `query()`：它把 limit 钳到 MAX_QUERY_LIMIT，超过后快照会被静默截断。
+        let conn = self.db.lock_ok();
+        let mut stmt = conn.prepare(
+            "SELECT id, content_type, content, preview, source_app, created_at, \
+             last_used_at, pinned, favorite, sensitive, size_bytes, hash, sync_state, \
+             source_app_icon, tag \
+             FROM clips ORDER BY pinned DESC, created_at DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            match Self::row_to_item(row) {
+                Ok(item) => items.push(item),
+                Err(e) => {
+                    let id = row.get::<_, i64>(0).unwrap_or(-1);
+                    tracing::warn!("同步快照跳过无法解析的条目 id={id}: {e}");
+                }
+            }
+        }
+        Ok(items)
     }
 }

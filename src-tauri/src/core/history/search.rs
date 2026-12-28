@@ -4,10 +4,12 @@ use rusqlite::types::Value;
 
 use super::super::clipboard::types::HistoryQuery;
 
-/// 将用户关键词转成安全的 FTS5 MATCH 查询串（每个词双引号包裹，隐式 AND）。
+/// 将用户关键词转成安全的 FTS5 MATCH 查询串（每个词双引号包裹，隐式 AND，并过滤 `\0`）。
 pub fn fts_query(keyword: &str) -> String {
     keyword
         .split_whitespace()
+        .map(|term| term.replace('\0', ""))
+        .filter(|term| !term.is_empty())
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" ")
@@ -18,6 +20,9 @@ fn like_pattern(term: &str) -> String {
     let mut out = String::with_capacity(term.len() + 4);
     out.push('%');
     for ch in term.chars() {
+        if ch == '\0' {
+            continue;
+        }
         if matches!(ch, '\\' | '%' | '_') {
             out.push('\\');
         }
@@ -46,10 +51,11 @@ pub fn build_query(q: &HistoryQuery) -> (String, Vec<Value>) {
     let mut params: Vec<Value> = Vec::new();
 
     if let Some(keyword) = q.keyword.as_deref().map(str::trim) {
-        if !keyword.is_empty() {
+        let cleaned = keyword.replace('\0', "");
+        if !cleaned.is_empty() {
             let mut fts_terms = Vec::new();
             let mut short_terms = Vec::new();
-            for term in keyword.split_whitespace() {
+            for term in cleaned.split_whitespace() {
                 if term.chars().count() >= 3 {
                     fts_terms.push(term);
                 } else {
@@ -58,8 +64,10 @@ pub fn build_query(q: &HistoryQuery) -> (String, Vec<Value>) {
             }
             if !fts_terms.is_empty() {
                 let fts = fts_query(&fts_terms.join(" "));
-                wheres.push("c.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?)".into());
-                params.push(Value::Text(fts));
+                if !fts.is_empty() {
+                    wheres.push("c.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?)".into());
+                    params.push(Value::Text(fts));
+                }
             }
             for short in short_terms {
                 let pat = like_pattern(short);

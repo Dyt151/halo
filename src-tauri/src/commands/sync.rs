@@ -21,6 +21,18 @@ pub fn get_sync_status(state: State<'_, AppState>) -> SyncStatus {
     state.sync.status()
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = tauri::Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = tauri::Url::parse(b.trim()) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str() == ub.host_str()
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
 /// 测试连通性（评审 S6）：直接用界面上**尚未保存**的凭据试一次 PROPFIND，
 /// 成功才让用户点保存，避免「保存完才发现密码错」。
 #[tauri::command]
@@ -30,10 +42,22 @@ pub async fn test_sync(
     provider: Option<SyncProviderKind>,
 ) -> CommandResult<String> {
     let mut creds = credentials;
-    // 界面没有重新输入密码时（输入框只显示占位符），用钥匙串里的旧密码。
+    let url = creds.url.trim().to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(AppError::with_details(
+            3005,
+            "WebDAV 地址格式不正确",
+            "需要以 http:// 或 https:// 开头",
+        ));
+    }
+    creds.url = url;
+    // 仅当目标地址与已保存配置同源时才从钥匙串回填旧密码，防止把钥匙串密码发往任意第三方 URL。
     if creds.password.is_empty() {
-        if let Some(pw) = crate::secrets::webdav_password() {
-            creds.password = pw;
+        let saved_url = state.config.get().sync.credentials.url;
+        if same_origin(&creds.url, &saved_url) {
+            if let Some(pw) = crate::secrets::webdav_password() {
+                creds.password = pw;
+            }
         }
     }
     let kind = provider.unwrap_or(SyncProviderKind::WebDav);
@@ -85,15 +109,6 @@ pub fn set_sync_settings(
     state: State<'_, AppState>,
     input: SyncSettingsInput,
 ) -> CommandResult<SyncConfig> {
-    if let Some(pw) = input.password.as_deref() {
-        crate::secrets::set_webdav_password(pw)
-            .map_err(|e| AppError::with_details(3100, "保存密码到钥匙串失败", e))?;
-    }
-    if let Some(pp) = input.passphrase.as_deref() {
-        crate::secrets::set_sync_passphrase(pp)
-            .map_err(|e| AppError::with_details(3101, "保存口令到钥匙串失败", e))?;
-    }
-
     // 0 表示关闭定时；其余一律抬到下限，避免 1 秒一次的畸形值（评审 S6）。
     let interval_secs = if input.interval_secs == 0 {
         0
@@ -101,8 +116,7 @@ pub fn set_sync_settings(
         input.interval_secs.max(MIN_INTERVAL_SECS)
     };
 
-    // 地址与远端文件名先校验：否则要等到第一次同步才报错，
-    // 而那时的错误信息（reqwest 的英文）对用户毫无指引。
+    // 先完成全部参数与口令存在性校验，再写入钥匙串，避免校验失败却已改坏/清空钥匙串。
     let url = input.url.trim().to_string();
     if input.enabled {
         if url.is_empty() {
@@ -125,14 +139,26 @@ pub fn set_sync_settings(
         return Err(AppError::with_details(
             3005,
             "远端文件名不合法",
-            "不能包含 .. 、完整网址、反斜杠或控制字符；子目录用 / 分隔",
+            "不能包含 .. 、完整网址、百分号、反斜杠或控制字符；子目录用 / 分隔",
         ));
     }
 
-    // 界面已经拦了一道，后端再守一道：加密开关与口令必须在同一个真实状态上。
-    // 否则会遇到「已保存、但每次同步都报口令为空」的僵尸配置。
-    if input.encryption && !crate::secrets::has_sync_passphrase() {
+    let will_have_passphrase = match input.passphrase.as_deref() {
+        Some("") => false,
+        Some(_) => true,
+        None => crate::secrets::has_sync_passphrase(),
+    };
+    if input.encryption && !will_have_passphrase {
         return Err(AppError::new(3004, "开启端到端加密前需要设置口令"));
+    }
+
+    if let Some(pw) = input.password.as_deref() {
+        crate::secrets::set_webdav_password(pw)
+            .map_err(|e| AppError::with_details(3100, "保存密码到钥匙串失败", e))?;
+    }
+    if let Some(pp) = input.passphrase.as_deref() {
+        crate::secrets::set_sync_passphrase(pp)
+            .map_err(|e| AppError::with_details(3101, "保存口令到钥匙串失败", e))?;
     }
 
     let next = SyncConfig {
@@ -159,6 +185,7 @@ pub fn set_sync_settings(
     state.sync.stop();
     state.sync.start(interval_secs);
 
+    crate::commands::write_settings_bridge(&state);
     let _ = state.app.emit(crate::events::CONFIG_CHANGED, &saved);
     Ok(saved.sync)
 }

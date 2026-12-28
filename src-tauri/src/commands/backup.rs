@@ -207,7 +207,12 @@ pub fn import_data(input: ImportInput, state: State<'_, AppState>) -> CommandRes
 
     let bundle_dir = backup_json.parent().map(|p| p.to_path_buf());
     let files_src: Option<PathBuf> = bundle_dir.as_ref().map(|b| b.join("files"));
+    let icons_src: Option<PathBuf> = bundle_dir.as_ref().map(|b| b.join("icons"));
     let local_files = files_dir();
+    let local_icons = crate::storage::icons_dir();
+    let _ = std::fs::create_dir_all(&local_files);
+    let _ = std::fs::create_dir_all(&local_icons);
+    let sens_policy = state.config.get().sensitivity;
 
     let mut summary = ImportSummary::default();
 
@@ -229,6 +234,41 @@ pub fn import_data(input: ImportInput, state: State<'_, AppState>) -> CommandRes
                 *path = new_path.to_string_lossy().into_owned();
             }
         }
+        // 图标同样重写回本机 icons_dir 并从包内恢复。
+        if let Some(icon) = &mut item.source_app_icon {
+            if let Some(fname) = Path::new(icon.as_str())
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+            {
+                let new_icon = local_icons.join(&fname);
+                if let Some(src) = icons_src.as_ref().map(|d| d.join(&fname)) {
+                    if src.exists() && !new_icon.exists() {
+                        let _ = std::fs::copy(&src, &new_icon);
+                    }
+                }
+                if new_icon.is_file() {
+                    *icon = new_icon.to_string_lossy().into_owned();
+                } else {
+                    item.source_app_icon = None;
+                }
+            }
+        }
+
+        // 所有入库路径统一经过敏感策略过滤（跳过已本地加密或已脱敏条目）。
+        if !crate::core::sensitivity::is_encrypted(&item.content) {
+            match crate::core::sensitivity::apply(&state.sensitivity, sens_policy, item.content) {
+                Some((sens, transformed)) => {
+                    item.sensitive = item.sensitive || sens;
+                    item.content = transformed;
+                    item.preview = item.content.preview(200);
+                    item.size_bytes = item.content.size_bytes();
+                }
+                None => {
+                    summary.skipped += 1;
+                    continue;
+                }
+            }
+        }
 
         let created = item.created_at;
         match state.history.insert_with_time(item, created) {
@@ -240,12 +280,18 @@ pub fn import_data(input: ImportInput, state: State<'_, AppState>) -> CommandRes
         }
     }
 
+    if summary.clips > 0 {
+        state.sync_recent_media_bridge();
+        use tauri::Emitter;
+        let _ = state.app.emit(crate::events::HISTORY_DELETED, ());
+    }
+
     if input.restore_config {
         match serde_json::from_value::<crate::config::settings::Config>(file.config.clone()) {
             Ok(cfg) => {
                 let patch = serde_json::to_value(cfg)
                     .map_err(|e| AppError::with_details(2004, "读取配置失败", e.to_string()))?;
-                if let Err(e) = state.config.patch(patch) {
+                if let Err(e) = crate::commands::apply_config_patch(&state, patch) {
                     summary.errors.push(format!("恢复配置失败：{e}"));
                 }
             }

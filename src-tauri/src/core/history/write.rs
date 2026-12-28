@@ -315,10 +315,12 @@ impl HistoryService {
         )?;
         conn.execute("DELETE FROM clips", [])?;
         for path in paths {
-            if !crate::core::icloud::is_vault_file_path(std::path::Path::new(&path)) {
+            if is_local_deletable_image(&path) {
                 let _ = std::fs::remove_file(path);
             }
         }
+        drop(conn);
+        self.undo.lock_ok().clear();
         Ok(())
     }
 
@@ -330,13 +332,18 @@ impl HistoryService {
             width,
             height,
         };
-        let preview = content.preview(200);
+        let fallback_preview = content.preview(200);
         let size_bytes = content.size_bytes() as i64;
         let content_json = serde_json::to_string(&content)?;
         let conn = self.db.lock_ok();
+        // 仅在原 preview 仍是以 `🖼 ` 开头（尚未写入 OCR 识别摘要）时更新 preview，避免覆盖 OCR 文本。
         let updated = conn.execute(
-            "UPDATE clips SET content = ?1, preview = ?2, size_bytes = ?3 WHERE id = ?4 AND content_type = 'image'",
-            params![content_json, preview, size_bytes, id],
+            "UPDATE clips
+             SET content = ?1,
+                 preview = CASE WHEN preview LIKE '🖼 %' OR preview = '' THEN ?2 ELSE preview END,
+                 size_bytes = ?3
+             WHERE id = ?4 AND content_type = 'image'",
+            params![content_json, fallback_preview, size_bytes, id],
         )?;
         Ok(updated > 0)
     }
@@ -348,6 +355,8 @@ impl HistoryService {
         conn.execute("DELETE FROM clips", [])?;
         conn.execute("DELETE FROM sync_tombstones", [])?;
         let _ = conn.execute("INSERT INTO clips_fts(clips_fts) VALUES('rebuild')", []);
+        drop(conn);
+        self.undo.lock_ok().clear();
         Ok(())
     }
 

@@ -4,8 +4,8 @@ pub mod platform;
 pub mod types;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use tokio::sync::mpsc;
 use tokio::time::{self, Duration};
@@ -15,14 +15,14 @@ use self::types::{hash_content, ClipContent, ClipEvent};
 use crate::error::AppError;
 use crate::lock_ext::LockExt;
 
-/// 原生划词静默 ⌘C 探测期间的短期监控抑制截止时间戳（毫秒），避免把用户未主动复制的选中文字误录进历史。
+/// 原生划词静默 ⌘C 探测期间的短期监控抑制截止时间戳（单调时钟毫秒），
+/// 使用单调时钟避免系统对时/回拨导致剪贴板监控卡死。
 static CLIPBOARD_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn now_monotonic_ms() -> u64 {
+    let origin = *MONOTONIC_EPOCH.get_or_init(Instant::now);
+    origin.elapsed().as_millis() as u64
 }
 
 /// 供原生 Objective-C 划词静默探测在发送临时 ⌘C 前短暂抑制剪贴板轮询（上限 1000ms）。
@@ -30,13 +30,15 @@ fn now_epoch_ms() -> u64 {
 #[no_mangle]
 pub extern "C" fn halo_clipboard_suppress_ms(ms: u64) {
     let clamped = ms.min(1000);
-    let until = now_epoch_ms().saturating_add(clamped);
+    let until = now_monotonic_ms().saturating_add(clamped);
     CLIPBOARD_SUPPRESS_UNTIL_MS.fetch_max(until, Ordering::SeqCst);
 }
 
 /// 监控器共享状态（可在后台任务间安全克隆）。
 struct MonitorState {
     port: Arc<dyn ClipboardPort>,
+    /// 串行化轮询与自写更新，避免后台轮询 / 面板补检 / capture_now 并发读到同一个 changeCount 导致重复 PNG 与回声泄漏。
+    poll_lock: Mutex<()>,
     last_change_count: AtomicU64,
     last_hash: Mutex<Option<String>>,
     running: AtomicBool,
@@ -50,7 +52,7 @@ struct MonitorState {
     /// 回贴/复制都会写剪贴板，`changeCount` 随之 +1，轮询会把这次写入当成
     /// 「用户新复制的内容」再入库一遍：轻则条目被顶到最前、多响一次提示音，
     /// 重则（开着「粘贴为纯文本」）hash 变了，历史里多出一条重复记录。
-    self_write: Mutex<Option<(String, std::time::Instant)>>,
+    self_write: Mutex<Option<(String, Instant)>>,
 }
 
 /// 自写指纹的有效期：只用来吃掉紧接着的那一次回声。
@@ -60,6 +62,7 @@ impl MonitorState {
     fn new() -> Self {
         Self {
             port: Arc::from(platform_port()),
+            poll_lock: Mutex::new(()),
             last_change_count: AtomicU64::new(0),
             last_hash: Mutex::new(None),
             running: AtomicBool::new(false),
@@ -72,7 +75,22 @@ impl MonitorState {
     /// 登记一次「自己写的剪贴板内容」，下一轮轮询读到同样的 hash 就跳过。
     fn mark_self_write(&self, content: &ClipContent) {
         let mut guard = self.self_write.lock_ok();
-        *guard = Some((hash_content(content), std::time::Instant::now()));
+        *guard = Some((hash_content(content), Instant::now()));
+    }
+
+    /// 原子完成「登记自写 → 写系统剪贴板 → 推进 changeCount」，彻底消除图片路径哈希差异与并发回声。
+    fn write_without_echo(
+        &self,
+        port: &dyn ClipboardPort,
+        content: &ClipContent,
+    ) -> Result<(), self::platform::ClipError> {
+        let _guard = self.poll_lock.lock_ok();
+        self.mark_self_write(content);
+        port.write(content)?;
+        if let Ok(cc) = self.port.change_count() {
+            self.last_change_count.store(cc, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// 判断本次读到的内容是不是自己刚写的那一份（是则消费掉登记）。
@@ -97,7 +115,8 @@ impl MonitorState {
     }
 
     fn poll_once(&self) -> Result<Option<ClipEvent>, AppError> {
-        if now_epoch_ms() < CLIPBOARD_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst) {
+        let _guard = self.poll_lock.lock_ok();
+        if now_monotonic_ms() < CLIPBOARD_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst) {
             return Ok(None);
         }
         let cc = self
@@ -180,7 +199,9 @@ impl ClipboardMonitor {
                 && state.generation.load(Ordering::SeqCst) == generation
             {
                 interval.tick().await;
-                if let Ok(Some(event)) = state.poll_once() {
+                let st = state.clone();
+                let polled = tauri::async_runtime::spawn_blocking(move || st.poll_once()).await;
+                if let Ok(Ok(Some(event))) = polled {
                     if tx.send(event).is_err() {
                         state.running.store(false, Ordering::SeqCst);
                         break;
@@ -222,6 +243,15 @@ impl ClipboardMonitor {
     /// 先登记才能保证回声一定被认出来。
     pub fn mark_self_write(&self, content: &ClipContent) {
         self.state.mark_self_write(content);
+    }
+
+    /// 原子写入剪贴板并同步推进 `changeCount`，避免图片/HTML 写回产生回声与重复入库。
+    pub fn write_without_echo(
+        &self,
+        port: &dyn ClipboardPort,
+        content: &ClipContent,
+    ) -> Result<(), self::platform::ClipError> {
+        self.state.write_without_echo(port, content)
     }
 
     /// 单次轮询（供手动触发或测试使用）。

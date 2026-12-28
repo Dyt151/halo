@@ -7,7 +7,7 @@ import FinderSync
 /// 无法写任意目录，也不应该承担这些动作；这样只有一条执行路径，行为不会漂移。
 /// 环形转换**不进右键菜单**：它的唯一入口是 Finder 里 Option＋左键拖动。
 
-private let extensionBundleIdentifier = "com.halo.desktop.FinderExtension"
+private let extensionBundleIdentifier = Bundle.main.bundleIdentifier ?? "com.halo.desktop.FinderExtension"
 private let appGroupIdentifier = "group.com.halo.desktop"
 private let wakeURLString = "halo-finder://wake"
 private let actionURLPrefix = "halo-finder://action?payload="
@@ -25,6 +25,7 @@ private enum Action: String {
 @objc(HaloFinderSync)
 final class HaloFinderSync: FIFinderSync {
     private let fileManager = FileManager.default
+    private let logQueue = DispatchQueue(label: "com.halo.finder.log", qos: .utility)
 
     override init() {
         super.init()
@@ -261,29 +262,32 @@ final class HaloFinderSync: FIFinderSync {
 
     private func log(_ message: String) {
         NSLog("HaloFinder[\(extensionBundleIdentifier)]: %@", message)
-        guard let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return
-        }
-        let dir = support.appendingPathComponent("HaloFinder", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("finder.log")
+        logQueue.async { [weak self] in
+            guard let self else { return }
+            guard let support = self.fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                return
+            }
+            let dir = support.appendingPathComponent("HaloFinder", isDirectory: true)
+            try? self.fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("finder.log")
 
-        // 日志只用于排查扩展是否被 Finder 唤起；限制大小，避免无限增长。
-        if let attrs = try? fileManager.attributesOfItem(atPath: file.path),
-           let size = attrs[.size] as? NSNumber,
-           size.intValue > 512 * 1024 {
-            try? fileManager.removeItem(at: file)
-        }
+            // 日志只用于排查扩展是否被 Finder 唤起；限制大小，避免无限增长。
+            if let attrs = try? self.fileManager.attributesOfItem(atPath: file.path),
+               let size = attrs[.size] as? NSNumber,
+               size.intValue > 512 * 1024 {
+                try? self.fileManager.removeItem(at: file)
+            }
 
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
-        guard let data = line.data(using: .utf8) else { return }
-        if fileManager.fileExists(atPath: file.path),
-           let handle = try? FileHandle(forWritingTo: file) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: file, options: .atomic)
+            let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+            guard let data = line.data(using: .utf8) else { return }
+            if self.fileManager.fileExists(atPath: file.path),
+               let handle = try? FileHandle(forWritingTo: file) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? data.write(to: file, options: .atomic)
+            }
         }
     }
 }

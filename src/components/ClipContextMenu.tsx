@@ -229,7 +229,7 @@ export default function ClipContextMenu({
         role="menu"
       >
         {item("回贴", () => onPaste(state.clip), { shortcut: "⏎" })}
-        {state.clip.content.kind === "text" &&
+        {(state.clip.content.kind === "html" || state.clip.content.kind === "text") &&
           onPastePlain &&
           item("粘贴为纯文本", () => onPastePlain(state.clip), { shortcut: "⇧⏎" })}
         {item("复制", () => onCopy(state.clip), { shortcut: "⌘C" })}

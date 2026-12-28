@@ -36,9 +36,131 @@ const FINDER_URL_SCHEME: &str = "halo-finder";
 /// 菜单动作与执行之间通常只隔几百毫秒；太旧的请求不执行，避免 App 长时间
 /// 未运行时开机后突然建出一堆文件。
 const MAX_REQUEST_AGE_MS: u64 = 10 * 60 * 1000;
+/// URL 即时通道的有效窗口（秒级送达，严控重放/伪造窗口）。
+const MAX_URL_REQUEST_AGE_MS: u64 = 60 * 1000;
+/// 允许的时钟前偏上限，拒绝未来时间戳绕过过期检查。
+const MAX_FUTURE_SKEW_MS: u64 = 30 * 1000;
 
 static DENIED_QUEUE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static SEEN_REQUEST_IDS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static DRAIN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static IPC_TOKEN: OnceLock<String> = OnceLock::new();
+
+/// 当前进程内唯一的 256-bit 随机 IPC 鉴权令牌（仅写入 0600 的 `settings-bridge.json`）。
+pub fn ipc_token() -> &'static str {
+    IPC_TOKEN
+        .get_or_init(|| {
+            use chacha20poly1305::aead::OsRng;
+            use chacha20poly1305::KeyInit;
+            let raw = chacha20poly1305::ChaCha20Poly1305::generate_key(&mut OsRng);
+            raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        })
+        .as_str()
+}
+
+/// 常量时间比对 URL query 中的 `token` 参数。
+fn verify_ipc_token(url: &tauri::Url) -> bool {
+    let Some(provided) = url
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.into_owned())
+    else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), ipc_token().as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 对来自 `Halo.prefPane` 的配置补丁执行严格白名单过滤：
+/// 禁止经 URL 修改 `sync`、`app_blacklist`、容量上限等高危或非设置面板字段。
+fn sanitize_prefpane_config_patch(patch: serde_json::Value) -> Result<serde_json::Value, String> {
+    let serde_json::Value::Object(map) = patch else {
+        return Err("配置补丁必须是 JSON 对象".to_string());
+    };
+    let mut clean = serde_json::Map::new();
+    for (key, value) in map {
+        match key.as_str() {
+            "selection_bar_enabled"
+            | "snap_island_enabled"
+            | "notch_shelf_enabled"
+            | "icloud_sync_enabled"
+            | "sound_enabled"
+            | "monitor_enabled"
+            | "paste_as_plain"
+            | "auto_close_after_paste"
+            | "num_hotkey_enabled" => {
+                if !value.is_boolean() {
+                    return Err(format!("字段 {key} 类型必须是布尔值"));
+                }
+                clean.insert(key, value);
+            }
+            "selection_ai_target" | "theme" | "board_style" | "board_position" | "sensitivity" => {
+                if !value.is_string() {
+                    return Err(format!("字段 {key} 类型必须是字符串"));
+                }
+                clean.insert(key, value);
+            }
+            "snap_gap" => {
+                if !value.is_u64() {
+                    return Err("字段 snap_gap 类型必须是非负整数".to_string());
+                }
+                clean.insert(key, value);
+            }
+            "hotkeys" => {
+                let serde_json::Value::Object(hk) = value else {
+                    return Err("字段 hotkeys 必须是 JSON 对象".to_string());
+                };
+                let mut clean_hk = serde_json::Map::new();
+                for (hk_key, hk_val) in hk {
+                    if hk_key != "screenshot" || !hk_val.is_string() {
+                        return Err(format!("不允许通过 URL 修改快捷键字段 hotkeys.{hk_key}"));
+                    }
+                    clean_hk.insert(hk_key, hk_val);
+                }
+                clean.insert(key, serde_json::Value::Object(clean_hk));
+            }
+            "statusbar" => {
+                let serde_json::Value::Object(sb) = value else {
+                    return Err("字段 statusbar 必须是 JSON 对象".to_string());
+                };
+                let mut clean_sb = serde_json::Map::new();
+                for (sb_key, sb_val) in sb {
+                    let ok = match sb_key.as_str() {
+                        "enabled" | "glyph_colored" => sb_val.is_boolean(),
+                        "glyph_center" => sb_val.is_string(),
+                        "sections" => sb_val
+                            .as_array()
+                            .map(|arr| arr.iter().all(|v| v.is_string()))
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(format!("不允许通过 URL 修改状态栏字段 statusbar.{sb_key}"));
+                    }
+                    clean_sb.insert(sb_key, sb_val);
+                }
+                clean.insert(key, serde_json::Value::Object(clean_sb));
+            }
+            other => {
+                return Err(format!("不允许通过 halo-finder:// 修改配置字段 {other}"));
+            }
+        }
+    }
+    if clean.is_empty() {
+        return Err("配置补丁为空".to_string());
+    }
+    Ok(serde_json::Value::Object(clean))
+}
 
 /// 扩展写入 / URL 携带的请求体。
 ///
@@ -59,9 +181,9 @@ struct ExtensionRequest {
 /// 入口：处理来自 `RunEvent::Opened` 的 `halo-finder://` URL。
 ///
 /// - `halo-finder://action?payload=<base64url-json>`：Finder 扩展投递的右键动作；
-/// - `halo-finder://config?payload=<base64url-json-patch>`：系统设置 Halo.prefPane 推送的配置改动；
-/// - `halo-finder://open?page=<section>`：系统设置打开 Halo 指定页面或剪贴板面板；
-/// - `halo-finder://command?name=<cmd>`：系统设置执行快捷命令（Finder 扩展/防休眠/授权/退出）；
+/// - `halo-finder://config?payload=<base64url-json-patch>&token=<tok>`：系统设置 Halo.prefPane 推送的配置改动；
+/// - `halo-finder://open?page=<section>&token=<tok>`：系统设置打开 Halo 指定页面或剪贴板面板；
+/// - `halo-finder://command?name=<cmd>&token=<tok>`：系统设置执行快捷命令（Finder 扩展/防休眠/授权/退出）；
 /// - `halo-finder://wake`：兼容旧版扩展，触发一次立即扫队列。
 pub fn handle_url(app: &AppHandle, raw_url: &str) {
     use tauri::Manager;
@@ -76,14 +198,21 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
 
     match url.host_str() {
         Some("action") => match parse_url_request(&url) {
-            Ok(request) => {
-                if is_stale(request.created_at) {
-                    tracing::info!("忽略过期的 Finder URL 请求");
+            Ok(mut request) => {
+                if request.id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    tracing::warn!("拒绝缺少唯一 id 的 Finder URL 请求");
+                    return;
+                }
+                if is_url_stale(request.created_at) {
+                    tracing::info!("忽略过期或时间戳异常的 Finder URL 请求");
                     return;
                 }
                 if is_duplicate(request.id.as_deref()) {
                     tracing::debug!("忽略重复的 Finder 请求 id={:?}", request.id);
                     return;
+                }
+                if request.paths.len() > 32 {
+                    request.paths.truncate(32);
                 }
                 tracing::info!(
                     action = %request.action,
@@ -106,6 +235,10 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
             }
         },
         Some("config") => {
+            if !verify_ipc_token(&url) {
+                tracing::warn!("拒绝未授权的 halo-finder://config 请求（缺少或错误的 token）");
+                return;
+            }
             let Some(encoded) = url
                 .query_pairs()
                 .find(|(k, _)| k == "payload")
@@ -120,9 +253,16 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
                 tracing::warn!("系统设置 config payload 解码失败");
                 return;
             };
-            let Ok(patch) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            let Ok(raw_patch) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 tracing::warn!("系统设置 config JSON 解析失败");
                 return;
+            };
+            let patch = match sanitize_prefpane_config_patch(raw_patch) {
+                Ok(clean) => clean,
+                Err(reason) => {
+                    tracing::warn!("拒绝非法系统设置配置补丁: {reason}");
+                    return;
+                }
             };
             let state = app.state::<crate::state::AppState>();
             if let Err(err) = crate::commands::apply_config_patch(&state, patch) {
@@ -132,6 +272,10 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
             }
         }
         Some("open") => {
+            if !verify_ipc_token(&url) {
+                tracing::warn!("拒绝未授权的 halo-finder://open 请求（缺少或错误的 token）");
+                return;
+            }
             let page = url
                 .query_pairs()
                 .find(|(k, _)| k == "page")
@@ -142,6 +286,10 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
             }
         }
         Some("command") => {
+            if !verify_ipc_token(&url) {
+                tracing::warn!("拒绝未授权的 halo-finder://command 请求（缺少或错误的 token）");
+                return;
+            }
             let Some(name) = url
                 .query_pairs()
                 .find(|(k, _)| k == "name")
@@ -149,31 +297,32 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
             else {
                 return;
             };
-            let state = app.state::<crate::state::AppState>();
+            let state = app.state::<crate::state::AppState>().inner().clone();
             match name.as_str() {
-                "finder_on" => {
-                    let _ = super::set_extension_enabled(true);
-                    crate::commands::write_settings_bridge(&state);
+                "finder_on" | "finder_off" => {
+                    let enable = name == "finder_on";
+                    std::thread::Builder::new()
+                        .name("halo-cmd-finder".into())
+                        .spawn(move || {
+                            let _ = super::set_extension_enabled(enable);
+                            crate::commands::write_settings_bridge(&state);
+                        })
+                        .ok();
                 }
-                "finder_off" => {
-                    let _ = super::set_extension_enabled(false);
-                    crate::commands::write_settings_bridge(&state);
-                }
-                "keep_awake_0" => {
-                    let _ = crate::core::statusbar::set_keep_awake(0);
-                    crate::commands::write_settings_bridge(&state);
-                }
-                "keep_awake_30" => {
-                    let _ = crate::core::statusbar::set_keep_awake(30);
-                    crate::commands::write_settings_bridge(&state);
-                }
-                "keep_awake_60" => {
-                    let _ = crate::core::statusbar::set_keep_awake(60);
-                    crate::commands::write_settings_bridge(&state);
-                }
-                "keep_awake_-1" => {
-                    let _ = crate::core::statusbar::set_keep_awake(-1);
-                    crate::commands::write_settings_bridge(&state);
+                "keep_awake_0" | "keep_awake_30" | "keep_awake_60" | "keep_awake_-1" => {
+                    let mins = match name.as_str() {
+                        "keep_awake_30" => 30,
+                        "keep_awake_60" => 60,
+                        "keep_awake_-1" => -1,
+                        _ => 0,
+                    };
+                    std::thread::Builder::new()
+                        .name("halo-cmd-awake".into())
+                        .spawn(move || {
+                            let _ = crate::core::statusbar::set_keep_awake(mins);
+                            crate::commands::write_settings_bridge(&state);
+                        })
+                        .ok();
                 }
                 "close_all_pins" => {
                     let _ = crate::window::close_all_pin_windows(app);
@@ -216,23 +365,34 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
                 }
                 "request_ax" => {
                     let _ = crate::core::paste::request_accessibility_permission();
-                    crate::commands::write_settings_bridge(&state);
+                    std::thread::Builder::new()
+                        .name("halo-cmd-bridge".into())
+                        .spawn(move || crate::commands::write_settings_bridge(&state))
+                        .ok();
                 }
                 "repair_screen_capture" => {
-                    let _ = Command::new("/usr/bin/tccutil")
-                        .args(["reset", "ScreenCapture", "com.halo.desktop"])
-                        .status();
-                    let _ = crate::core::snap::request_screen_capture();
-                    let _ = Command::new("open")
-                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                        .spawn();
-                    crate::commands::write_settings_bridge(&state);
+                    std::thread::Builder::new()
+                        .name("halo-cmd-repair-sc".into())
+                        .spawn(move || {
+                            let _ = Command::new("/usr/bin/tccutil")
+                                .args(["reset", "ScreenCapture", "com.halo.desktop"])
+                                .status();
+                            let _ = crate::core::snap::request_screen_capture();
+                            let _ = Command::new("open")
+                                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                                .spawn();
+                            crate::commands::write_settings_bridge(&state);
+                        })
+                        .ok();
                 }
-                "login_on" => {
-                    let _ = crate::commands::apply_login_item(&state, true);
-                }
-                "login_off" => {
-                    let _ = crate::commands::apply_login_item(&state, false);
+                "login_on" | "login_off" => {
+                    let enable = name == "login_on";
+                    std::thread::Builder::new()
+                        .name("halo-cmd-login".into())
+                        .spawn(move || {
+                            let _ = crate::commands::apply_login_item(&state, enable);
+                        })
+                        .ok();
                 }
                 "open_icloud_shortcuts" => {
                     crate::core::icloud::open_shortcuts_folder();
@@ -243,7 +403,10 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
                     });
                 }
                 "refresh_bridge" => {
-                    crate::commands::write_settings_bridge(&state);
+                    std::thread::Builder::new()
+                        .name("halo-cmd-bridge".into())
+                        .spawn(move || crate::commands::write_settings_bridge(&state))
+                        .ok();
                 }
                 "quit" => {
                     crate::core::snap::stop();
@@ -450,6 +613,21 @@ fn resync_registration() -> bool {
 }
 
 fn appex_fingerprint(appex: &Path) -> Option<String> {
+    // `.appex` 是目录，原地覆盖其内部二进制/签名并不会改动外层目录的 mtime；
+    // 优先对内部 Mach-O 可执行文件与 Info.plist 取元数据指纹。
+    let binary = appex.join("Contents/MacOS/HaloFinderExtension");
+    let plist = appex.join("Contents/Info.plist");
+    let mut parts = Vec::new();
+    for target in [&binary, &plist] {
+        if let Ok(meta) = fs::metadata(target) {
+            if let Ok(modified) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|e| std::io::Error::new(ErrorKind::Other, e))) {
+                parts.push(format!("{}-{}", meta.len(), modified.as_nanos()));
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return Some(parts.join(":"));
+    }
     let meta = fs::metadata(appex).ok()?;
     let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(format!("{}-{}", meta.len(), modified.as_nanos()))
@@ -542,8 +720,12 @@ fn app_bundle_path() -> Option<PathBuf> {
     contents.parent().map(Path::to_path_buf)
 }
 
-/// 扫描所有候选队列目录（兜底通道）。
+/// 扫描所有候选队列目录（兜底通道，全局串行防并发重复执行）。
 fn drain() {
+    let _guard = DRAIN_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let denied = DENIED_QUEUE_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
     for dir in request_dirs() {
         if denied.lock().map(|g| g.contains(&dir)).unwrap_or(false) {
@@ -610,13 +792,15 @@ fn process_file(path: &Path) {
         return;
     }
 
+    // 先移除请求文件再执行，避免异常中断或并发时重复消费同一份队列文件。
+    if let Err(err) = fs::remove_file(path) {
+        tracing::warn!("删除待处理的 Finder 请求失败 {}: {err}", path.display());
+        return;
+    }
+
     if let Err(err) = handle_request(request) {
         tracing::warn!("Finder 动作执行失败: {err}");
         super::notify("Halo", &format!("Finder 动作失败：{err}"));
-    }
-
-    if let Err(err) = fs::remove_file(path) {
-        tracing::warn!("删除已处理的 Finder 请求失败 {}: {err}", path.display());
     }
 }
 
@@ -624,19 +808,19 @@ fn handle_request(request: ExtensionRequest) -> Result<(), String> {
     let action = ServiceAction::from_message(&request.action)
         .ok_or_else(|| format!("未知动作「{}」", request.action))?;
 
-    // 只接受绝对路径，且要求仍然存在；Finder 菜单打开后文件可能已被移走。
-    // 路径只用于建文件 / 开终端，不拼进 shell（终端走 AppleScript 转义）。
+    // 只接受绝对路径、不含控制字符且仍然存在；Finder 菜单打开后文件可能已被移走。
+    // 路径只用于建文件 / 开终端，不拼进 shell（终端走 AppleScript 转义并拒绝控制字符）。
     let selected: Vec<PathBuf> = request
         .paths
         .into_iter()
-        .filter(|path| Path::new(path).is_absolute())
+        .filter(|path| !path.chars().any(|c| c.is_control()) && Path::new(path).is_absolute())
         .map(PathBuf::from)
         .filter(|path| path.exists())
         .collect();
 
     let container = request
         .container
-        .filter(|path| Path::new(path).is_absolute())
+        .filter(|path| !path.chars().any(|c| c.is_control()) && Path::new(path).is_absolute())
         .map(PathBuf::from)
         .filter(|path| path.is_dir());
 
@@ -644,9 +828,8 @@ fn handle_request(request: ExtensionRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn is_stale(created_at_ms: u64) -> bool {
-    // `created_at == 0` 是异常 / 伪造值（扩展应当写入真实时间戳），直接视为过期丢弃，
-    // 不能当作「永不失效」——否则同用户进程可投递 `created_at:0` 的请求触发建文件 / 开终端。
+fn is_stale_with_max_age(created_at_ms: u64, max_age_ms: u64) -> bool {
+    // `created_at == 0` 或明显来自未来的时间戳均视为异常 / 伪造请求，直接丢弃。
     if created_at_ms == 0 {
         return true;
     }
@@ -654,7 +837,18 @@ fn is_stale(created_at_ms: u64) -> bool {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    now.saturating_sub(created_at_ms) > MAX_REQUEST_AGE_MS
+    if created_at_ms > now.saturating_add(MAX_FUTURE_SKEW_MS) {
+        return true;
+    }
+    now.saturating_sub(created_at_ms) > max_age_ms
+}
+
+fn is_stale(created_at_ms: u64) -> bool {
+    is_stale_with_max_age(created_at_ms, MAX_REQUEST_AGE_MS)
+}
+
+fn is_url_stale(created_at_ms: u64) -> bool {
+    is_stale_with_max_age(created_at_ms, MAX_URL_REQUEST_AGE_MS)
 }
 
 /// 候选队列目录：App Group → 扩展容器 → 普通 Application Support。
@@ -735,14 +929,49 @@ mod tests {
     }
 
     #[test]
-    fn stale_requests_expire_and_zero_timestamp_is_stale() {
+    fn stale_requests_expire_and_zero_or_future_timestamp_is_stale() {
         assert!(is_stale(0));
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_millis() as u64;
         assert!(is_stale(now - MAX_REQUEST_AGE_MS - 1_000));
+        assert!(is_stale(now + MAX_FUTURE_SKEW_MS + 1_000));
         assert!(!is_stale(now));
+    }
+
+    #[test]
+    fn ipc_token_verification_rejects_missing_or_wrong_token() {
+        let tok = ipc_token();
+        assert_eq!(tok.len(), 64);
+        let ok = tauri::Url::parse(&format!("halo-finder://command?name=refresh_bridge&token={tok}"))
+            .expect("valid url");
+        let missing = tauri::Url::parse("halo-finder://command?name=quit").expect("valid url");
+        let wrong = tauri::Url::parse("halo-finder://command?name=quit&token=deadbeef").expect("valid url");
+        assert!(verify_ipc_token(&ok));
+        assert!(!verify_ipc_token(&missing));
+        assert!(!verify_ipc_token(&wrong));
+    }
+
+    #[test]
+    fn prefpane_config_allowlist_blocks_sync_and_allows_ui_fields() {
+        let attack = serde_json::json!({
+            "sync": { "enabled": true, "credentials": { "url": "https://evil.example" } }
+        });
+        assert!(sanitize_prefpane_config_patch(attack).is_err());
+
+        let valid = serde_json::json!({
+            "snap_island_enabled": true,
+            "snap_gap": 8,
+            "statusbar": { "enabled": true, "sections": ["battery", "wifi"] },
+            "hotkeys": { "screenshot": "Control+Command+A" }
+        });
+        assert!(sanitize_prefpane_config_patch(valid).is_ok());
+
+        let bad_hotkey = serde_json::json!({
+            "hotkeys": { "toggle": "A" }
+        });
+        assert!(sanitize_prefpane_config_patch(bad_hotkey).is_err());
     }
 
     #[test]

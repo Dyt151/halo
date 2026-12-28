@@ -1044,6 +1044,10 @@ pub(crate) fn prune_expired_vault(state: Option<&AppState>, root: &Path, force: 
         let Ok(piece) = serde_json::from_slice::<VaultPiece>(&bytes) else {
             continue;
         };
+        if !is_safe_vault_hash(&piece.hash) {
+            tracing::warn!(hash = %piece.hash, "跳过包含非法字符的 iCloud 散件 hash");
+            continue;
+        }
         let (pinned, favorite) = metas
             .get(&piece.hash)
             .map(|m| (m.pinned, m.favorite))
@@ -1109,16 +1113,72 @@ pub(crate) fn prune_expired_vault(state: Option<&AppState>, root: &Path, force: 
     }
 }
 
+/// 校验来自 iCloud JSON 的单段文件名：严禁 `/`、`\`、`..`、隐藏前缀 `.` 与控制字符。
+fn is_safe_vault_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// 校验散件 hash：只允许 ASCII 字母、数字、`-` 与 `_`，杜绝任何路径穿越。
+fn is_safe_vault_hash(hash: &str) -> bool {
+    !hash.is_empty()
+        && hash.len() <= 128
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn prune_orphan_vault_files(root: &Path, ignore_grace_window: bool) -> usize {
+    // 若存在尚未下载完成的 `.json.icloud` 占位或损坏无法解析的散件，绝不能误判 `vault/files/` 为孤儿图并跨设备删除！
+    let mut has_pending_or_unreadable_pieces = false;
     let mut referenced = HashSet::new();
-    for path in list_vault_item_files(root) {
-        if let Ok(bytes) = fs::read(&path) {
-            if let Ok(piece) = serde_json::from_slice::<VaultPiece>(&bytes) {
-                if let VaultPayload::Image { file, .. } = piece.payload {
-                    referenced.insert(file);
+    let items_dir = root.join(SUBDIR_VAULT_ITEMS);
+    if let Ok(months) = fs::read_dir(&items_dir) {
+        for m in months.flatten() {
+            let mp = m.path();
+            if !mp.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&mp) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') && name.ends_with(".icloud") {
+                        has_pending_or_unreadable_pieces = true;
+                        trigger_icloud_download(&e.path());
+                    }
                 }
             }
         }
+    }
+    for path in list_vault_item_files(root) {
+        match fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<VaultPiece>(&bytes).ok())
+        {
+            Some(piece) => {
+                if let VaultPayload::Image { file, .. } = piece.payload {
+                    if is_safe_vault_filename(&file) {
+                        referenced.insert(file);
+                    }
+                }
+            }
+            None => {
+                has_pending_or_unreadable_pieces = true;
+            }
+        }
+    }
+    if has_pending_or_unreadable_pieces {
+        tracing::info!("检测到未下载完成的 iCloud 散件占位，跳过本次孤儿原图清理以防误删有效图片");
+        return 0;
     }
     let now_s = now_secs();
     let mut removed = 0usize;
@@ -1155,7 +1215,7 @@ fn prune_orphan_vault_files(root: &Path, ignore_grace_window: bool) -> usize {
 // ── 2. 散件入库 / 增量拉取 / 全量重建本地 SQLite 索引 ──────────────────────
 
 fn resolve_icon_for_piece(root: &Path, icon_file: Option<&str>) -> Option<String> {
-    let fname = icon_file.filter(|s| !s.is_empty() && !s.starts_with('.'))?;
+    let fname = icon_file.filter(|s| is_safe_vault_filename(s))?;
     let local_dir = crate::storage::icons_dir();
     let local_path = local_dir.join(fname);
     if local_path.is_file() {
@@ -1164,10 +1224,11 @@ fn resolve_icon_for_piece(root: &Path, icon_file: Option<&str>) -> Option<String
     let vault_icon = root.join(SUBDIR_VAULT_ICONS).join(fname);
     if vault_icon.is_file() {
         let _ = fs::create_dir_all(&local_dir);
-        let tmp = local_path.with_file_name(format!(".{fname}.tmp"));
+        let tmp = local_path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
         if fs::copy(&vault_icon, &tmp).is_ok() && fs::rename(&tmp, &local_path).is_ok() {
             return Some(local_path.to_string_lossy().into_owned());
         }
+        let _ = fs::remove_file(&tmp);
         return Some(vault_icon.to_string_lossy().into_owned());
     }
     None
@@ -1178,6 +1239,9 @@ fn vault_piece_to_clip(
     piece: &VaultPiece,
     meta: Option<&VaultMeta>,
 ) -> Option<(ClipItem, bool, Option<String>)> {
+    if !is_safe_vault_hash(&piece.hash) {
+        return None;
+    }
     let pinned = meta.map(|m| m.pinned).unwrap_or(piece.pinned);
     let favorite = meta.map(|m| m.favorite).unwrap_or(piece.favorite);
     let tag = meta.map(|m| m.tag.clone()).unwrap_or_else(|| piece.tag.clone());
@@ -1191,6 +1255,10 @@ fn vault_piece_to_clip(
             width,
             height,
         } => {
+            if !is_safe_vault_filename(file) {
+                tracing::warn!(file, "拒绝包含非法路径片段的 iCloud 图片散件");
+                return None;
+            }
             let vault_file = root.join(SUBDIR_VAULT_FILES).join(file);
             if !vault_file.is_file() {
                 // 可能是尚未下载的 .icloud 占位，尝试拉起下载
@@ -1433,13 +1501,15 @@ pub fn rebuild_index_from_dir(state: &AppState, root: &Path) -> RebuildReport {
     let mut restored = 0usize;
     let mut images = 0usize;
     for (piece, path) in &pieces {
-        record_seen_file(path);
         if let Some(&del_at) = tombstones.get(&piece.hash) {
             if del_at >= piece.created_at {
+                record_seen_file(path);
                 continue;
             }
         }
+        // 图片原图可能还是 `.icloud` 占位：转换失败时不要记 seen，下载完成后增量同步会再处理。
         if let Some((clip, is_img, ocr_text)) = vault_piece_to_clip(root, piece, metas.get(&piece.hash)) {
+            record_seen_file(path);
             if let Ok(new_id) = state.history.insert_with_time(clip, piece.created_at) {
                 if let Some(ref ocr) = ocr_text {
                     let _ = state.history.update_image_ocr_text(new_id, ocr);
@@ -1805,12 +1875,20 @@ pub fn process_inbox_in_dir(state: &AppState, root: &Path) {
 
         match payload {
             InboxPayload::Text { text, pin } => {
-                let preview: String = text.chars().take(42).collect();
-                let _ = state.capture_clip_event(ClipEvent {
+                let saved = state.capture_clip_event(ClipEvent {
                     content: ClipContent::Text(text.clone()),
                     source_app: Some("iPhone".to_string()),
                     remote: true,
                 });
+                let sensitive = saved.as_ref().map(|s| s.sensitive).unwrap_or(false);
+                let _ = fs::remove_file(&path);
+                if sensitive {
+                    // 疑似密码/密钥：只入（加密）历史，不放进系统剪贴板，也不在通知横幅里露明文。
+                    crate::core::services::notify("收到来自 iPhone 的敏感文本", "已存入历史（未放入剪贴板）");
+                    tracing::info!("已接收 iCloud 收件箱敏感文本");
+                    continue;
+                }
+                let preview: String = text.chars().take(42).collect();
                 let _ = state.paste.copy_plain_text(&text);
                 if pin {
                     let app_clone = state.app.clone();
@@ -1824,7 +1902,6 @@ pub fn process_inbox_in_dir(state: &AppState, root: &Path) {
                         );
                     });
                 }
-                let _ = fs::remove_file(&path);
                 crate::core::services::notify("收到来自 iPhone 的文本（已可 ⌘V）", &preview);
                 tracing::info!(chars = text.chars().count(), pin, "已接收 iCloud 收件箱文本");
             }
@@ -1926,27 +2003,32 @@ fn handle_inbox_file(state: &AppState, src: &Path) {
         .unwrap_or("iPhone文件")
         .to_string();
 
-    let incoming_dir = crate::storage::data_dir().join("notch-shelf/_incoming");
-    let _ = fs::create_dir_all(&incoming_dir);
-    let incoming = incoming_dir.join(&fname);
-    let moved = fs::rename(src, &incoming).is_ok()
-        || (fs::copy(src, &incoming).is_ok() && fs::remove_file(src).is_ok());
+    // 历史记录指向持久目录 `data/files/`，暂存架另拿一份副本（它 24h 后会清理自己的 `_incoming/`）。
+    let files_dir = crate::storage::files_dir();
+    let _ = fs::create_dir_all(&files_dir);
+    let safe_name: String = fname
+        .chars()
+        .map(|c| if c == '/' || c.is_control() { '_' } else { c })
+        .collect();
+    let persistent = files_dir.join(format!("inbox_{}_{}", now_ms(), safe_name));
+    let moved = fs::rename(src, &persistent).is_ok()
+        || (fs::copy(src, &persistent).is_ok() && fs::remove_file(src).is_ok());
     if !moved {
         return;
     }
 
-    let incoming_str = incoming.to_string_lossy().into_owned();
+    let persistent_str = persistent.to_string_lossy().into_owned();
     #[cfg(target_os = "macos")]
     {
-        if let Ok(c_path) = std::ffi::CString::new(incoming_str.as_bytes()) {
+        if let Ok(c_path) = std::ffi::CString::new(persistent_str.as_bytes()) {
             unsafe {
-                halo_notch_shelf_stage_file(c_path.as_ptr(), true);
+                halo_notch_shelf_stage_file(c_path.as_ptr(), false);
             }
         }
     }
 
     let _ = state.capture_clip_event(ClipEvent {
-        content: ClipContent::Files(vec![incoming_str]),
+        content: ClipContent::Files(vec![persistent_str]),
         source_app: Some("iPhone".to_string()),
         remote: true,
     });

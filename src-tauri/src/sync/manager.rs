@@ -153,7 +153,7 @@ impl SyncManager {
 
         // 2. 构造本地快照并推送。
         let snapshot = self.build_snapshot()?;
-        let payload = self.encode_snapshot(&snapshot, sync_cfg)?;
+        let payload = self.encode_snapshot(&snapshot, sync_cfg).await?;
         provider
             .push(&sync_cfg.credentials, &sync_cfg.remote_file, &payload)
             .await?;
@@ -218,13 +218,30 @@ impl SyncManager {
             Err(e) => return Err(e),
         };
         let plain = if sync_cfg.encryption {
-            let key = self.derive_key(sync_cfg)?;
-            // AEAD 校验失败无法区分「口令错」与「远端不是密文」：两条都提示。
-            Crypto::decrypt(&key, &raw).map_err(|_| {
-                SyncError::Crypto(
-                    "远端快照解密失败：口令与上传时不一致，或远端文件不是本应用加密的".to_string(),
-                )
-            })?
+            let passphrase = sync_cfg.passphrase.clone();
+            // 新版密文带 `HALO1` + 16 字节盐头，任意新设备只要口令一致即可直接派生同密钥解密；
+            // 兼容旧版未带盐头密文（回退到本机 SQLite salt）。
+            const MAGIC: &[u8; 5] = b"HALO1";
+            let (salt, body) = if raw.len() > MAGIC.len() + 16 && &raw[..MAGIC.len()] == MAGIC {
+                let mut s = [0u8; 16];
+                s.copy_from_slice(&raw[MAGIC.len()..MAGIC.len() + 16]);
+                (s, raw[MAGIC.len() + 16..].to_vec())
+            } else {
+                let s = self.get_or_create_salt().map_err(SyncError::Crypto)?;
+                (s, raw)
+            };
+            tokio::task::spawn_blocking(move || {
+                let key = Crypto::derive_key(&passphrase, &salt).map_err(SyncError::Crypto)?;
+                // AEAD 校验失败无法区分「口令错」与「远端不是密文」：两条都提示。
+                Crypto::decrypt(&key, &body).map_err(|_| {
+                    SyncError::Crypto(
+                        "远端快照解密失败：口令与上传时不一致，或远端文件不是本应用加密的"
+                            .to_string(),
+                    )
+                })
+            })
+            .await
+            .map_err(|e| SyncError::Crypto(format!("解密任务异常：{e}")))??
         } else {
             // 远端是密文而本机关了加密：直接用 serde 会报「expected value at line 1 column 1」，
             // 用户完全看不出是加密开关不一致。
@@ -262,26 +279,29 @@ impl SyncManager {
         })
     }
 
-    fn encode_snapshot(
+    async fn encode_snapshot(
         &self,
         snapshot: &SyncSnapshot,
         sync_cfg: &crate::config::settings::SyncConfig,
     ) -> Result<Vec<u8>, SyncError> {
         let plain = serde_json::to_vec(snapshot).map_err(|e| SyncError::Serialization(e.to_string()))?;
         if sync_cfg.encryption {
-            let key = self.derive_key(sync_cfg)?;
-            Crypto::encrypt(&key, &plain).map_err(SyncError::Crypto)
+            let salt = self.get_or_create_salt().map_err(SyncError::Crypto)?;
+            let passphrase = sync_cfg.passphrase.clone();
+            tokio::task::spawn_blocking(move || {
+                let key = Crypto::derive_key(&passphrase, &salt).map_err(SyncError::Crypto)?;
+                let ct = Crypto::encrypt(&key, &plain).map_err(SyncError::Crypto)?;
+                let mut out = Vec::with_capacity(5 + 16 + ct.len());
+                out.extend_from_slice(b"HALO1");
+                out.extend_from_slice(&salt);
+                out.extend_from_slice(&ct);
+                Ok(out)
+            })
+            .await
+            .map_err(|e| SyncError::Crypto(format!("加密任务异常：{e}")))?
         } else {
             Ok(plain)
         }
-    }
-
-    fn derive_key(
-        &self,
-        sync_cfg: &crate::config::settings::SyncConfig,
-    ) -> Result<[u8; 32], SyncError> {
-        let salt = self.get_or_create_salt().map_err(SyncError::Crypto)?;
-        Crypto::derive_key(&sync_cfg.passphrase, &salt).map_err(SyncError::Crypto)
     }
 
     fn get_or_create_salt(&self) -> Result<[u8; 16], String> {

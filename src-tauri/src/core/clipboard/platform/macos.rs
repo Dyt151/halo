@@ -59,18 +59,9 @@ impl ClipboardPort for MacClipboardPort {
         let mut clipboard =
             Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
 
-        // 按优先级读取：文本 → HTML → 图片（P0 仅文本 + HTML）。
-        match clipboard.get_text() {
-            Ok(text) if !text.trim().is_empty() => return Ok(ClipContent::Text(text)),
-            _ => {}
-        }
-
-        match clipboard.get().html() {
-            Ok(html) if !html.trim().is_empty() => return Ok(ClipContent::Html(html)),
-            _ => {}
-        }
-
-        // 文件列表（P1，数据模型已预留）。
+        // 按语义完整度从高到低读取：文件列表 → HTML → 纯文本 → 图片。
+        // macOS Finder 复制文件时会附带纯文本文件名，浏览器复制富文本时会附带纯文本回退；
+        // 若先读 `get_text()` 会把文件列表和富文本全部误吞成纯文本。
         match clipboard.get().file_list() {
             Ok(files) if !files.is_empty() => {
                 let paths = files
@@ -79,6 +70,16 @@ impl ClipboardPort for MacClipboardPort {
                     .collect();
                 return Ok(ClipContent::Files(paths));
             }
+            _ => {}
+        }
+
+        match clipboard.get().html() {
+            Ok(html) if !html.trim().is_empty() => return Ok(ClipContent::Html(html)),
+            _ => {}
+        }
+
+        match clipboard.get_text() {
+            Ok(text) if !text.trim().is_empty() => return Ok(ClipContent::Text(text)),
             _ => {}
         }
 
@@ -105,8 +106,9 @@ impl ClipboardPort for MacClipboardPort {
                 .set_text(text.clone())
                 .map_err(|e| ClipError::Operation(e.to_string())),
             ClipContent::Html(html) => {
+                // 使用完整的去标签纯文本作为回退，不再用 preview(1024) 截断并抹掉换行。
                 let fallback = crate::core::clipboard::types::ClipContent::Html(html.clone())
-                    .preview(1024);
+                    .search_text();
                 clipboard
                     .set_html(html.clone(), Some(fallback))
                     .map_err(|e| ClipError::Operation(e.to_string()))
@@ -153,9 +155,17 @@ impl ClipboardPort for MacClipboardPort {
         unsafe {
             let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
             let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-            let app: *mut AnyObject = msg_send![ws, frontmostApplication];
-            let name: *mut AnyObject = msg_send![app, localizedName];
-            let result = Self::nsstring_to_string(name);
+            let result = if ws.is_null() {
+                None
+            } else {
+                let app: *mut AnyObject = msg_send![ws, frontmostApplication];
+                if app.is_null() {
+                    None
+                } else {
+                    let name: *mut AnyObject = msg_send![app, localizedName];
+                    Self::nsstring_to_string(name)
+                }
+            };
             let _: () = msg_send![pool, release];
             result
         }

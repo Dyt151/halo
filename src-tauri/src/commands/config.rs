@@ -40,6 +40,17 @@ pub fn apply_config_patch(state: &AppState, patch: serde_json::Value) -> Command
 
 /// 把当前配置与关键运行态镜像写到 `~/.halo/settings-bridge.json`，供 macOS「系统设置 → Halo」面板实时读取。
 pub fn write_settings_bridge(state: &AppState) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static BRIDGE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let _guard = BRIDGE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let cfg = state.config.get();
     let finder = crate::core::services::status();
     let ax_granted = crate::core::paste::has_accessibility_permission();
@@ -53,6 +64,7 @@ pub fn write_settings_bridge(state: &AppState) {
     let snapshot = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
+        "ipc_token": crate::core::services::bridge_ipc_token(),
         "accessibility_granted": ax_granted,
         "screen_capture_granted": screen_granted,
         "login_item_enabled": login_item.enabled,
@@ -67,10 +79,18 @@ pub fn write_settings_bridge(state: &AppState) {
     let dir = crate::storage::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let target = dir.join("settings-bridge.json");
-    let tmp = dir.join("settings-bridge.json.tmp");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("settings-bridge.{}.{}.tmp", std::process::id(), seq));
     if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
         if std::fs::write(&tmp, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
             let _ = std::fs::rename(&tmp, &target);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

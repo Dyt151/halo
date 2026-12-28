@@ -1,7 +1,7 @@
 //! 端到端加密：argon2 口令派生 + chacha20poly1305 AEAD。
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
 /// 加密工具（对称 AEAD + KDF）。
@@ -22,19 +22,19 @@ impl Crypto {
         Ok(key)
     }
 
-    /// 生成 16 字节随机盐。
+    /// 生成 16 字节密码学安全随机盐（完整 128-bit 熵）。
     pub fn generate_salt() -> [u8; 16] {
-        let id = uuid::Uuid::new_v4();
+        let raw = ChaCha20Poly1305::generate_key(&mut OsRng);
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(id.as_bytes());
+        salt.copy_from_slice(&raw[..16]);
         salt
     }
 
-    /// 生成 12 字节随机 nonce。
+    /// 生成 12 字节密码学安全随机 nonce（完整 96-bit 熵，不再截取含固定版本位的 UUIDv4）。
     fn generate_nonce() -> [u8; 12] {
-        let id = uuid::Uuid::new_v4();
+        let raw = ChaCha20Poly1305::generate_key(&mut OsRng);
         let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&id.as_bytes()[..12]);
+        nonce.copy_from_slice(&raw[..12]);
         nonce
     }
 

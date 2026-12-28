@@ -39,33 +39,43 @@ impl SidecarHandle {
         })
     }
 
-    /// 发送一条 JSON-RPC 请求并等待响应。
+    /// 发送一条 JSON-RPC 请求并等待匹配 id 的响应（防止并发或超时后响应错位）。
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let line = format!("{}\n", serde_json::to_string(&req).map_err(|e| e.to_string())?);
 
+        // 串行化写入与读取，避免并发调用时响应帧互串。
+        let mut stdout = self.stdout.lock().await;
         {
             let mut stdin = self.stdin.lock().await;
             stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
             stdin.flush().await.map_err(|e| e.to_string())?;
         }
 
-        let resp_line = tokio::time::timeout(
-            Duration::from_secs(10),
-            async {
-                let mut stdout = self.stdout.lock().await;
+        let resp = tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..32 {
                 let mut buf = String::new();
-                stdout.read_line(&mut buf).await?;
-                Ok::<String, std::io::Error>(buf)
-            },
-        )
+                let n = stdout.read_line(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("module process closed stdout".to_string());
+                }
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let val: Value = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("bad module response: {e}"))?;
+                // 跳过过期响应或无 id 的通知帧，直到收到匹配本次请求的响应。
+                if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                    return Ok(val);
+                }
+            }
+            Err("too many unmatched module responses".to_string())
+        })
         .await
-        .map_err(|_| "module response timeout".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "module response timeout".to_string())??;
 
-        let resp: Value =
-            serde_json::from_str(resp_line.trim()).map_err(|e| format!("bad module response: {e}"))?;
         if let Some(err) = resp.get("error") {
             return Err(err.to_string());
         }

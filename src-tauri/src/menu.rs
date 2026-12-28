@@ -47,7 +47,8 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
     let hide = PredefinedMenuItem::hide(app, Some("隐藏 Halo"))?;
     let hide_others = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
     let show_all = PredefinedMenuItem::show_all(app, Some("全部显示"))?;
-    let quit = PredefinedMenuItem::quit(app, Some("退出 Halo"))?;
+    // 使用自定义退出项触发 app.exit(0)（code=Some(0)），避免被常驻防退出 ExitRequested(code=None) 误拦。
+    let quit = MenuItem::with_id(app, "quit", "退出 Halo", true, Some("CmdOrCtrl+Q"))?;
 
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -114,8 +115,12 @@ fn build_window_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
 pub fn handle_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     match event.id().0.as_str() {
         "settings" => crate::window::show_main_window_with_page(app, Some("settings".into())),
-        "show_history" => crate::window::show_main_window_with_page(app, Some("history".into())),
-        "show_panel" => crate::window::toggle_panel_window(app),
+        // 内置管理窗口已切换为系统设置 PrefPane，「打开历史」直接唤出剪贴板面板。
+        "show_history" | "show_panel" => crate::window::toggle_panel_window(app),
+        "quit" => {
+            crate::core::snap::stop();
+            app.exit(0);
+        }
         // 撤销/重做只在**前台**窗口生效，具体做什么由前端按焦点决定。
         "undo" => emit_to_focused(app, "halo://menu-undo"),
         "redo" => emit_to_focused(app, "halo://menu-redo"),

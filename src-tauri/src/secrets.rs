@@ -8,13 +8,17 @@
 //! 读写是低频操作（保存设置时一次、同步时一次），进程启动开销可以忽略，
 //! 但省掉了 CFDictionary 的手工构造与释放，出问题的面小得多。
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+use base64::Engine;
 
 use crate::config::settings::SyncConfig;
 
 /// 钥匙串 service 名（钥匙串访问.app 里显示的条目名）。
 const SERVICE: &str = "Halo";
-/// 改名前的 service 名：存量密码还在这条下面，读到后顺手搬到 `Halo`。
+/// 改名前的 service 名：存量密码还在这条下面，读到后顺手搬到 `Halo` 并删除旧条目。
 const LEGACY_SERVICE: &str = "ClipBase";
 /// WebDAV 密码的 account 名。
 const ACCOUNT_WEBDAV: &str = "webdav-password";
@@ -22,77 +26,160 @@ const ACCOUNT_WEBDAV: &str = "webdav-password";
 const ACCOUNT_PASSPHRASE: &str = "sync-passphrase";
 /// 本地敏感剪贴板加密主密钥（32 字节随机数，base64 存钥匙串）。
 const ACCOUNT_LOCAL_MASTER_KEY: &str = "local-clip-master-key";
+/// 纯 ASCII Base64 编码前缀：规避 `/usr/bin/security` 对非 ASCII 密码按 hex 输出的损坏问题，
+/// 同时允许安全地通过 `security -i` 标准输入写入而不经过命令行 argv。
+const ENCODED_PREFIX: &str = "halo-b64:";
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadOutcome {
+    Found(String),
+    NotFound,
+    Error(String),
+}
+
+fn encode_secret(value: &str) -> String {
+    format!(
+        "{ENCODED_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(value.as_bytes())
+    )
+}
+
+fn decode_secret(raw: &str) -> String {
+    if let Some(b64) = raw.strip_prefix(ENCODED_PREFIX) {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return text;
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn is_not_found_stderr(stderr: &str) -> bool {
+    stderr.contains("could not be found")
+        || stderr.contains("The specified item could not be found")
+        || stderr.contains("errSecItemNotFound")
+}
 
 /// 写入（覆盖）一条通用密码。
 ///
-/// 代价说明（已知问题）：`security -w <value>` 会把
-/// 密码放进 argv，同一用户下的其它进程在此刻 `ps` 得到。要彻底消除得直接调
-/// Security.framework（SecItemAdd），但那会带上钥匙串 ACL 归属问题：存量条目
-/// 是由 `security` CLI 创建的，换实现可能让用户重新授权/读不到旧密码。
+/// 通过 `security -i` 交互标准输入写入，避免密码暴露在进程 `argv` (`ps`)，
+/// 并用 `halo-b64:` 封装为纯 ASCII，规避非 ASCII 口令被 `security` 转成 hex 的问题。
 pub fn store(account: &str, value: &str) -> Result<(), String> {
-    // `-U` 表示已存在则更新；`-w` 传密码。
-    let output = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-s",
-            SERVICE,
-            "-a",
-            account,
-            "-w",
-            value,
-            "-U",
-        ])
-        .output()
+    if account.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"') {
+        return Err("非法钥匙串 account 名称".to_string());
+    }
+    let encoded = encode_secret(value);
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("无法调用钥匙串: {e}"))?;
-    if output.status.success() {
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let cmd = format!(
+            "add-generic-password -s \"{SERVICE}\" -a \"{account}\" -w \"{encoded}\" -U\n"
+        );
+        stdin
+            .write_all(cmd.as_bytes())
+            .map_err(|e| format!("写入钥匙串命令失败: {e}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待钥匙串写入失败: {e}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() && !stderr.contains("security:") {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        Err(if stderr.is_empty() {
+            "写入钥匙串失败".to_string()
+        } else {
+            stderr
+        })
     }
 }
 
-/// 读取一条通用密码；条目不存在返回 `None`。
-pub fn load(account: &str) -> Option<String> {
-    read(SERVICE, account).or_else(|| {
-        // 改名后第一次读取：把旧 service 下的密码搬到新名字，之后就不用再回退。
-        let value = read(LEGACY_SERVICE, account)?;
-        let _ = store(account, &value);
-        Some(value)
-    })
+/// 读取一条通用密码（区分「确实不存在」与「钥匙串锁定/拒权等错误」）。
+fn load_outcome(account: &str) -> ReadOutcome {
+    match read_outcome(SERVICE, account) {
+        ReadOutcome::Found(v) => ReadOutcome::Found(v),
+        ReadOutcome::Error(e) => ReadOutcome::Error(e),
+        ReadOutcome::NotFound => match read_outcome(LEGACY_SERVICE, account) {
+            ReadOutcome::Found(v) => {
+                // 改名迁移后立刻删除旧 service 条目，避免后续 delete() 时旧密码复活。
+                if store(account, &v).is_ok() {
+                    let _ = delete_in_service(LEGACY_SERVICE, account);
+                }
+                ReadOutcome::Found(v)
+            }
+            other => other,
+        },
+    }
 }
 
-fn read(service: &str, account: &str) -> Option<String> {
-    let output = Command::new("/usr/bin/security")
+/// 读取一条通用密码；条目不存在或读取失败返回 `None`。
+pub fn load(account: &str) -> Option<String> {
+    match load_outcome(account) {
+        ReadOutcome::Found(v) => Some(v),
+        ReadOutcome::NotFound | ReadOutcome::Error(_) => None,
+    }
+}
+
+fn read_outcome(service: &str, account: &str) -> ReadOutcome {
+    let output = match Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service, "-a", account, "-w"])
         .output()
-        .ok()?;
+    {
+        Ok(o) => o,
+        Err(e) => return ReadOutcome::Error(format!("无法调用钥匙串: {e}")),
+    };
     if !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if is_not_found_stderr(&stderr) {
+            return ReadOutcome::NotFound;
+        }
+        return ReadOutcome::Error(if stderr.is_empty() {
+            format!("钥匙串退出码 {:?}", output.status.code())
+        } else {
+            stderr
+        });
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_string();
+    let raw = String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string();
+    let value = decode_secret(&raw);
     if value.is_empty() {
-        None
+        ReadOutcome::NotFound
     } else {
-        Some(value)
+        ReadOutcome::Found(value)
     }
 }
 
-/// 删除一条通用密码（不存在不报错）。
-pub fn delete(account: &str) -> Result<(), String> {
+fn delete_in_service(service: &str, account: &str) -> Result<(), String> {
     let output = Command::new("/usr/bin/security")
-        .args(["delete-generic-password", "-s", SERVICE, "-a", account])
+        .args(["delete-generic-password", "-s", service, "-a", account])
         .output()
         .map_err(|e| format!("无法调用钥匙串: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // 条目本来就不存在是按幂等处理，不算失败。
-    if stderr.contains("could not be found") || stderr.contains("The specified item could not be found") {
+    // 条目本来就不存在按幂等处理，不算失败。
+    if is_not_found_stderr(&stderr) {
         Ok(())
     } else {
         Err(stderr.trim().to_string())
     }
+}
+
+/// 删除一条通用密码（同步清理新旧 service，防止旧条目复活）。
+pub fn delete(account: &str) -> Result<(), String> {
+    let primary = delete_in_service(SERVICE, account);
+    let legacy = delete_in_service(LEGACY_SERVICE, account);
+    primary.and(legacy)
 }
 
 /// 有没有存过 WebDAV 密码。
@@ -150,35 +237,67 @@ pub fn hydrate_sync(sync: &mut SyncConfig) {
     }
 }
 
-/// 获取（或首次自动生成并写入钥匙串）本地敏感内容加密主密钥（32 字节）。
+/// 获取（或仅在确认「钥匙串内确实不存在」时首次生成并写入）本地敏感内容加密主密钥（32 字节）。
 ///
-/// 进程内缓存一次，避免每次剪贴板读写都拉起 `/usr/bin/security`。
-/// 钥匙串不可用时返回 `None`，调用方应降级为脱敏而不是写明文。
+/// - 仅在成功读取到有效密钥后缓存；若钥匙串临时锁定或授权失败，绝不生成新密钥覆盖旧条目，
+///   也不永久缓存 `None`，待用户解锁钥匙串后可自动恢复。
 pub fn local_master_key() -> Option<[u8; 32]> {
-    use base64::Engine;
     use chacha20poly1305::aead::OsRng;
     use chacha20poly1305::KeyInit;
-    use std::sync::OnceLock;
 
-    static CACHED: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        if let Some(encoded) = load(ACCOUNT_LOCAL_MASTER_KEY) {
+    static CACHED: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+    let mutex = CACHED.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = *guard {
+        return Some(key);
+    }
+
+    match load_outcome(ACCOUNT_LOCAL_MASTER_KEY) {
+        ReadOutcome::Found(encoded) => {
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) {
                 if bytes.len() == 32 {
                     let mut key = [0u8; 32];
                     key.copy_from_slice(&bytes);
+                    *guard = Some(key);
                     return Some(key);
                 }
             }
+            // 已有条目但内容损坏：不要静默覆盖，降级为脱敏并告警，由用户排查。
+            tracing::error!("钥匙串中的本地加密主密钥格式异常，已拒绝覆盖并降级为脱敏");
+            None
         }
-        let generated = chacha20poly1305::ChaCha20Poly1305::generate_key(&mut OsRng);
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&generated);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        if let Err(e) = store(ACCOUNT_LOCAL_MASTER_KEY, &encoded) {
-            tracing::warn!("无法把本地加密主密钥存入钥匙串，将降级为脱敏：{e}");
-            return None;
+        ReadOutcome::Error(err) => {
+            // 钥匙串锁定 / ACL 拒权 / 临时错误：绝不能用 `-U` 覆盖已有密钥！
+            tracing::warn!("读取钥匙串主密钥暂时失败（不会覆盖旧密钥），本次降级为脱敏：{err}");
+            None
         }
-        Some(key)
-    })
+        ReadOutcome::NotFound => {
+            let generated = chacha20poly1305::ChaCha20Poly1305::generate_key(&mut OsRng);
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&generated);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+            if let Err(e) = store(ACCOUNT_LOCAL_MASTER_KEY, &encoded) {
+                tracing::warn!("无法把本地加密主密钥存入钥匙串，将降级为脱敏：{e}");
+                return None;
+            }
+            *guard = Some(key);
+            Some(key)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_encoding_roundtrips_unicode_and_legacy_plaintext() {
+        let unicode = "中文口令!\n带空格 和 \"引号\" 🔑";
+        let encoded = encode_secret(unicode);
+        assert!(encoded.starts_with(ENCODED_PREFIX));
+        assert!(encoded.is_ascii());
+        assert_eq!(decode_secret(&encoded), unicode);
+        // 兼容旧版明文条目
+        assert_eq!(decode_secret("legacy-plain-secret"), "legacy-plain-secret");
+    }
 }

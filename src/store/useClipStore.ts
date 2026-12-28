@@ -255,9 +255,19 @@ export const useClipStore = create<ClipStore>((set, get) => ({
       return;
     }
     const existing = items.some((i) => i.id === item.id);
-    const next = existing
-      ? [item, ...items.filter((i) => i.id !== item.id)]
-      : [item, ...items].slice(0, 500);
+    const rest = items.filter((i) => i.id !== item.id);
+    // 保持与后端 `ORDER BY pinned DESC, created_at DESC` 一致：未置顶新条目插在置顶项之后。
+    let next: ClipItem[];
+    if (item.pinned) {
+      next = [item, ...rest];
+    } else {
+      const pinnedCount = rest.findIndex((i) => !i.pinned);
+      const insertAt = pinnedCount === -1 ? rest.length : pinnedCount;
+      next = [...rest.slice(0, insertAt), item, ...rest.slice(insertAt)];
+    }
+    if (!existing && next.length > 500) {
+      next = next.slice(0, 500);
+    }
     set({
       items: next,
       // 统计颗也要跟着走：只改 total 会让「文本 12 / 图片 3」与列表对不上，

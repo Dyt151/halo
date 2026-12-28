@@ -11,9 +11,22 @@ import AppKit
 import PreferencePanes
 
 private let haloBundleID = "com.halo.desktop"
-private let haloAppPath = "/Applications/开源软件/Halo.app"
 private let nativePaneWidth: CGFloat = 508
 private let nativePaneHeight: CGFloat = 752
+
+private func resolveHaloAppURL() -> URL? {
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: haloBundleID) {
+        return url
+    }
+    let candidates = [
+        "/Applications/Halo.app",
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Halo.app").path,
+    ]
+    for path in candidates where FileManager.default.fileExists(atPath: path) {
+        return URL(fileURLWithPath: path)
+    }
+    return nil
+}
 
 private let allStatusBarSections: [(id: String, title: String, icon: String, tint: NSColor)] = [
     ("battery", "电池", "battery.75", .systemGreen),
@@ -154,13 +167,28 @@ private final class AppleToggleSwitch: NSControl {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         var inside = true
-        while true {
-            guard let next = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) else { break }
+        var completed = false
+        while let win = window, win.isVisible {
+            guard let next = win.nextEvent(
+                matching: [.leftMouseUp, .leftMouseDragged, .appKitDefined],
+                until: Date(timeIntervalSinceNow: 2.0),
+                inMode: .eventTracking,
+                dequeue: true
+            ) else {
+                break
+            }
+            if next.type == .appKitDefined {
+                if !win.isVisible { break }
+                continue
+            }
             let pt = convert(next.locationInWindow, from: nil)
             inside = bounds.insetBy(dx: -6, dy: -6).contains(pt)
-            if next.type == .leftMouseUp { break }
+            if next.type == .leftMouseUp {
+                completed = true
+                break
+            }
         }
-        guard inside else { return }
+        guard completed && inside else { return }
         _state = (_state == .on) ? .off : .on
         updateVisuals(animated: true)
         if let action = self.action {
@@ -385,6 +413,7 @@ public final class HaloSettingsContentView: NSView {
     private var pollTimer: Timer?
     private var lastContentW: CGFloat = 0
     private var lastUserWriteAt: Date = .distantPast
+    private var ipcToken: String = ""
 
     private var bridgeURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -407,6 +436,18 @@ public final class HaloSettingsContentView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopPolling()
+        }
+    }
 
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -1005,8 +1046,8 @@ public final class HaloSettingsContentView: NSView {
            let img = NSImage(contentsOf: url) {
             return img
         }
-        if FileManager.default.fileExists(atPath: haloAppPath) {
-            return NSWorkspace.shared.icon(forFile: haloAppPath)
+        if let appURL = resolveHaloAppURL() {
+            return NSWorkspace.shared.icon(forFile: appURL.path)
         }
         return nil
     }
@@ -1036,6 +1077,9 @@ public final class HaloSettingsContentView: NSView {
         guard let data = try? Data(contentsOf: bridgeURL),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
+        }
+        if let tok = root["ipc_token"] as? String, !tok.isEmpty {
+            ipcToken = tok
         }
 
         suppressActions = true
@@ -1126,11 +1170,20 @@ public final class HaloSettingsContentView: NSView {
     @objc private func onQuit() { sendCommand("quit") }
 
     @objc private func onLaunch() {
-        let url = URL(fileURLWithPath: haloAppPath)
+        guard let url = resolveHaloAppURL() else {
+            flash("未找到 Halo.app，请先将其移入「应用程序」目录")
+            return
+        }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = false
-        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { self?.reloadFromBridge() }
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] _, err in
+            DispatchQueue.main.async {
+                if let err {
+                    self?.flash("启动 Halo 失败：\(err.localizedDescription)")
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { self?.reloadFromBridge(force: true) }
+                }
+            }
         }
         flash("正在启动 Halo…")
     }
@@ -1291,15 +1344,28 @@ public final class HaloSettingsContentView: NSView {
 
     // MARK: - IPC
 
+    private func ensureIpcToken() -> String {
+        if !ipcToken.isEmpty { return ipcToken }
+        if let data = try? Data(contentsOf: bridgeURL),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let tok = root["ipc_token"] as? String {
+            ipcToken = tok
+        }
+        return ipcToken
+    }
+
     private func pushPatch(_ patch: [String: Any]) {
+        guard isRunning else {
+            flash("Halo 未运行，请先点击「启动 Halo」")
+            return
+        }
         lastUserWriteAt = Date()
         guard let data = try? JSONSerialization.data(withJSONObject: patch, options: []) else { return }
         let encoded = data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        openHaloURL("halo-finder://config?payload=\(encoded)", activates: false)
-        flash("设置已立即生效")
+        openHaloURL("halo-finder://config?payload=\(encoded)", activates: false, confirmMessage: "设置已立即生效")
     }
 
     private func sendCommand(_ name: String, onlyIfRunning: Bool = false) {
@@ -1310,14 +1376,32 @@ public final class HaloSettingsContentView: NSView {
         openHaloURL("halo-finder://command?name=\(name)", activates: false)
     }
 
-    private func openHaloURL(_ raw: String, activates: Bool) {
-        guard let url = URL(string: raw) else { return }
+    private func openHaloURL(_ raw: String, activates: Bool, confirmMessage: String? = nil) {
+        let tok = ensureIpcToken()
+        let fullRaw: String
+        if !tok.isEmpty {
+            let sep = raw.contains("?") ? "&" : "?"
+            fullRaw = "\(raw)\(sep)token=\(tok)"
+        } else {
+            fullRaw = raw
+        }
+        guard let url = URL(string: fullRaw) else { return }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = activates
         cfg.addsToRecentItems = false
         NSWorkspace.shared.open(url, configuration: cfg) { [weak self] _, error in
-            if error == nil {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { self?.reloadFromBridge() }
+            DispatchQueue.main.async {
+                if let error {
+                    self?.flash("无法与 Halo 通信：\(error.localizedDescription)")
+                } else {
+                    if let confirmMessage {
+                        self?.flash(confirmMessage)
+                    }
+                    // 延迟同步且遵守 lastUserWriteAt 防抖，避免旧 bridge 快照把开关瞬时弹回
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
+                        self?.reloadFromBridge(force: false)
+                    }
+                }
             }
         }
     }

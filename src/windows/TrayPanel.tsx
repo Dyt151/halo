@@ -222,6 +222,7 @@ export default function TrayPanel() {
   }, []);
 
   useEffect(() => {
+    let disposed = false;
     let unsubShow: (() => void) | undefined;
     let unsubHide: (() => void) | undefined;
     void refresh();
@@ -237,15 +238,24 @@ export default function TrayPanel() {
       void refreshSayAll();
       void refreshKeepAwake();
     }).then((fn) => {
-      unsubShow = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unsubShow = fn;
+      }
     });
     void onTrayHidden(() => {
       setVisible(false);
       setDetail(null);
     }).then((fn) => {
-      unsubHide = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unsubHide = fn;
+      }
     });
     return () => {
+      disposed = true;
       unsubShow?.();
       unsubHide?.();
     };

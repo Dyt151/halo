@@ -1,0 +1,82 @@
+# Halo 审计修复进度（交接文档）
+
+基线提交：`bcff2bb`（main）。所有改动均在工作区未提交。macOS 专属代码（ObjC / Swift / `cfg(target_os="macos")`）无法在 Linux 上编译，只做过静态审阅。
+
+## 执行顺序与状态
+
+| # | 步骤 | 状态 |
+|---|------|------|
+| 1 | URL Scheme 鉴权与路径注入安全漏洞 | ✅ 完成 |
+| 2 | 钥匙串、模块安全与 PrefPane 验签 | ✅ 完成 |
+| 3 | 剪贴板链路、富文本与面板交互 Bug | ✅ 完成 |
+| 4 | iCloud、收藏保护与存储一致性 | 🟡 大部分完成（剩余见下） |
+| 5 | 状态栏、语音指令、热键与窗口核心 Bug | ⏳ 待做 |
+| 6 | 原生 ObjC/Swift 崩溃与并发死锁 | ⏳ 待做 |
+| 7 | 构建脚本、配置默认值与僵尸入口 | ⏳ 待做 |
+| 8 | `cargo check/test`、`tsc` 验证 | ⏳ 待做 |
+
+## 已完成要点
+
+### 1. 安全
+- `core/services/bridge.rs`：256 位 `ipc_token` + 常量时间校验，`halo-finder://config|open|command` 需带 token；PrefPane 配置补丁白名单；`action` 限制 id/paths/时间戳/控制字符；`drain()` 加锁。
+- `core/services/mod.rs`、`macos.rs`：AppleScript/终端 cd 去除控制字符（`try_terminal_cd_script`）。
+- `commands/config.rs`：`write_settings_bridge` 加锁、唯一临时文件、`0600`、写入 `ipc_token`。
+- `tauri.conf.json`：assetProtocol scope 收窄。
+- `sync/webdav.rs`：拒绝 `%`。`statusbar/macos/input_source.rs`：路径约束 + 空数组越界。
+- `history/maintenance.rs`：仅删除 `files_dir()` 内图片；容量淘汰保护收藏；负 size 防护。
+- `history/write.rs`：clear/重建时清 undo；OCR 预览保留。
+- `native/capture/halo_ai_popup.m`、`halo_selection_bar.m`、`native/snap/halo_notch_shelf.m`：删除路径约束到 `~/.halo/pins` / shelf 目录，`@autoreleasepool`，读文件移出主线程。
+- `prefpane/HaloPrefPane.swift`：动态定位 Halo.app、带 token、定时器清理；`finder-extension/FinderSync.swift`：日志串行化。
+
+### 2. 钥匙串/模块
+- `secrets.rs`：区分 Found/NotFound/Error，锁定钥匙串时不覆盖主密钥；`security -i` 通过 stdin 写入；清理旧 `ClipBase` 项。
+- `config/settings/sync.rs`：密码/口令不序列化到磁盘。`commands/sync.rs`：校验同源后才注入密码。
+- `modules/host.rs`：启用回滚、`stop_all`、拒绝符号链接；`modules/sidecar.rs`：JSON-RPC id 匹配。
+- `build.rs`：链接 Security、ScreenCaptureKit 弱链接。`halo_prefpane_heal.m`：PrefPane 签名校验 + AX 超时。
+- `lib.rs`/`menu.rs`：Cmd+Q 正常退出、退出时停止模块。
+
+### 3. 剪贴板/前端
+- `clipboard/platform/macos.rs` 读优先级；`clipboard/mod.rs` 单调时钟、`write_without_echo`；`paste/mod.rs`；`sensitivity/mod.rs` 规则修正；`state.rs` 先算明文 hash；`commands/clipboard.rs` 翻译/问 AI 前解密。
+- 前端：`ClipItem/ClipDetail/ClipContextMenu/ClipRow/Panel/TrayPanel/PinImageWindow.tsx`、`sanitize.ts`、`useClipStore.ts`。
+
+### 4. iCloud/同步/备份
+- `history/search.rs` 去 `\0`；`history/read.rs::all()` 不再受 2000 条上限截断。
+- `sync/crypto.rs` OsRng；`sync/manager.rs` 密文头 `HALO1||salt||nonce||ct`，Argon2 放 `spawn_blocking`。
+- `commands/backup.rs` + `src/lib/ipc.ts` 参数结构修正、恢复图标、恢复后应用配置。
+- `core/icloud.rs`（已做）：文件名/hash 校验；孤儿清理遇 `.icloud` 占位中止；重建时未成功的散件不记 seen；导出视图跳过敏感/加密条目；收件箱敏感文本不上剪贴板/通知；收件箱文件存到持久路径 `data/files/inbox_*`。
+- `core/icloud.rs`（**未做，步骤 4 剩余**）：`set_enabled` 幂等 + `WATCHER_LOCK`，boot 线程内重检 `ENABLED`；散件写入/删除用 `VAULT_IO_LOCK` 串行化并跳过 `sensitivity::is_encrypted` 条目；`halo_icloud_on_fs_event` 线程 spawn 失败时复位 `FSEVENT_RUNNING`；`atomic_write` 用唯一临时名并在失败时删除；`pull_vault_changes_in_dir` 的远端配置 UI 更新放到 `run_on_main_thread`；`sync/manager.rs` 补跨设备解密单测。
+- `halo_icloud_watch.m`：`IgnoreSelf`。
+
+## 剩余工作（按顺序）
+
+### 步骤 5
+1. `statusbar/macos/network.rs` `set_power`：对 `NSError` 先取 `localizedDescription` 再转字符串；超时杀掉 `networksetup` 子进程。
+2. `statusbar/cf.rs`：`CFDictionaryCreate` 使用 `kCFTypeDictionaryKey/ValueCallBacks`。
+3. `statusbar/macos/mod.rs::menu_bar_dark`：域名 `.GlobalPreferences`，`None` 时返回 `Some(false)`，修 key 泄漏。
+4. `statusbar/macos/caffeinate.rs`：全局单调 `GENERATION`；分钟数上限。
+5. `statusbar/tray.rs`：动画结束后强制重绘静态图标；`Instant` 用 `checked_sub`；`volume_feedback.rs` 同理。
+6. `bluetooth.rs`：`saturating_sub`。`audio.rs`：`device_ids` 大小与 `AudioBufferList` 对齐。
+7. `window/visual.rs`：通知注册到 NSWorkspace 通知中心。
+8. `window/pin.rs`、`tray_panel.rs`：clamp 前保证 max≥min、`is_finite`、保持比例。
+9. `appicon/mod.rs`、`window/panel.rs`：释放 `NSBitmapImageRep`；ObjC BOOL 类型。
+10. `appindex/macos.rs`：删除覆盖 `AppleLanguages` 的代码；`isKindOfClass` 检查；`REFRESHING` RAII 复位。`sayall/macos.rs`：`initWithSuiteName:` 判空。
+11. `voicecmd/mod.rs`：`looks_like_domain` 排除 `.app` 且仅用于 OpenApp；URL 保留大小写；`CopiedOnly` 结果。
+12. `commands/config.rs::validate_hotkey`、`hotkey/mod.rs`：必须含主修饰键；仅 `stack_enabled` 时注册；重注册加锁。
+13. `commands/system.rs::reveal_path`：`.app` 用 `-R`。
+14. `commands/sayall.rs`、`commands/statusbar.rs`：阻塞调用放 `spawn_blocking`。
+15. `services/notify_native.rs`：autorelease pool。
+16. `config/mod.rs`：新装时持久化迁移标记。
+
+### 步骤 6（ObjC）
+- `halo_ai_popup.m`：`axApp` 判空；分发串行队列；非 PNG 转 PNG；发送按键前确认前台 App；`popoverDidClose:` 参数；`@try/@catch`；nil UTF-8。
+- `halo_screenshot.m`：sRGB 颜色取值；`NSTask` 管道死锁；SCK 回调代际检查；`@available(macOS 14)`；滚动截图取消；bitmap 判空；马赛克内存；AirDrop 竞态；UTF-16 截断；`en_US_POSIX`。
+- `halo_selection_bar.m`：AX 超时；鼠标抬起复位；盲复制前确认 PID + 黑名单；`setSuppressed:` 引用计数；`HaloDispatchToAI` 前台确认。
+- `halo_notch_shelf.m`：`NSTask` 死锁；缩略图线程安全；临时文件名唯一；启用/抑制状态。
+- `halo_snap_island.m`：AX 超时；屏幕比较用 `NSScreenNumber`；抑制恢复。
+- `halo_glass_shim.m`、`halo_vision_ocr.m`、`PowerUIPrivateAPI.m`/`halo_powerui_shim.m`：异常保护、参数校验、充电上限守卫。
+
+### 步骤 7
+`settings/mod.rs` `sound_enabled` 默认 true；`logging.rs` `halo_lib=debug`；`storage/db.rs` 先设 `busy_timeout`；`alert.rs` `NSUInteger`；`rust-version` 对齐；`entitlements.plist` 定位权限；`prefpane/build.sh` 加 `--options runtime --timestamp`；`capabilities/default.json` 删除 `ring`/`imehud`；`scripts/install-local.sh` 默认 `/Applications`；`scripts/import_icopy.py` LZFSE 缓冲区增长；README 截图热键 `⌃⌘A`；CI 加 fmt/clippy `-D warnings`。
+
+### 步骤 8
+Ubuntu 下 `sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev`，然后运行 `cargo check --all-targets` 与 `cargo test`（`--manifest-path src-tauri/Cargo.toml`），前端 `npm ci && npx tsc --noEmit`。
