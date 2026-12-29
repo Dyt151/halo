@@ -90,11 +90,11 @@ fn open_log() -> Option<File> {
 
 /// 初始化全局订阅器。只在 `run()` 里调用一次。
 ///
-/// 默认级别 `halo=debug,info`：本项目自己的 debug 日志（手势判定、起手文件、
+/// 默认级别 `halo_lib=debug,info`：本项目自己的 debug 日志（手势判定、起手文件、
 /// 选盘结果）默认就落盘，第三方库仍只记 info，避免日志被淹没。
 pub fn init() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("halo=debug,info"));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("halo_lib=debug,info"));
     // 两个分支各自创建 stderr layer：`fmt::Layer` 的订阅者类型参数是在
     // `.with()` 时推断的，共用一个变量会让两个分支的叠加类型互相矛盾。
     match open_log() {

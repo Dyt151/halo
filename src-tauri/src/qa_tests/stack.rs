@@ -173,7 +173,11 @@ fn stack_paste_all_does_not_count_copied_only_as_success() {
     assert_eq!(result.items[1].id, 20);
     assert!(!result.items[1].ok);
     assert!(
-        result.items[1].error.as_deref().unwrap_or_default().contains("辅助功能"),
+        result.items[1]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("辅助功能"),
         "{:?}",
         result.items[1]
     );

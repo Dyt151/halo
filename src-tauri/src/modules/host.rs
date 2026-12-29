@@ -87,8 +87,12 @@ impl ModuleHost {
         };
         for manifest in manifests {
             let known = matches!(
-                conn.query_row("SELECT 1 FROM modules WHERE id = ?1", [&manifest.id], |_| Ok(()))
-                    .optional(),
+                conn.query_row(
+                    "SELECT 1 FROM modules WHERE id = ?1",
+                    [&manifest.id],
+                    |_| Ok(())
+                )
+                .optional(),
                 Ok(Some(()))
             );
             if known {
@@ -130,11 +134,7 @@ impl ModuleHost {
     /// 模块目录内的入口文件（sidecar 可执行文件 / iframe 页面）。
     fn entry_path(&self, id: &ModuleId, entry: &str) -> CommandResult<PathBuf> {
         if !super::manifest::safe_relative_path(entry) {
-            return Err(AppError::with_details(
-                4001,
-                "模块入口路径不合法",
-                entry,
-            ));
+            return Err(AppError::with_details(4001, "模块入口路径不合法", entry));
         }
         Ok(self.module_dir(id)?.join(entry))
     }
@@ -223,7 +223,10 @@ impl ModuleHost {
         // 源目录就是安装目标时（用户把模块直接放进 modules/ 再点「安装」）
         // 不能「先删目标再复制」：那等于把源一起删掉，后续复制必定失败，
         // 模块目录也就永久没了。这种情形直接入库。
-        let src_is_dest = match (std::fs::canonicalize(src_path), std::fs::canonicalize(&dest)) {
+        let src_is_dest = match (
+            std::fs::canonicalize(src_path),
+            std::fs::canonicalize(&dest),
+        ) {
             (Ok(a), Ok(b)) => a == b,
             _ => src_path == dest.as_path(),
         };
@@ -236,7 +239,11 @@ impl ModuleHost {
                 // 否则模块目录里会多出一个「装了一半」的残留目录，
                 // 用户重装时还要手动去删。
                 let _ = std::fs::remove_dir_all(&dest);
-                return Err(AppError::with_details(4001, "复制模块文件失败", e.to_string()));
+                return Err(AppError::with_details(
+                    4001,
+                    "复制模块文件失败",
+                    e.to_string(),
+                ));
             }
         }
 
@@ -244,7 +251,13 @@ impl ModuleHost {
         let inserted = conn.execute(
             "INSERT INTO modules (id, name, version, manifest, enabled, grants, installed_at)
              VALUES (?1, ?2, ?3, ?4, 0, '[]', ?5)",
-            params![manifest.id, manifest.name, manifest.version.to_string(), manifest_json, now_ms()],
+            params![
+                manifest.id,
+                manifest.name,
+                manifest.version.to_string(),
+                manifest_json,
+                now_ms()
+            ],
         );
         if let Err(e) = inserted {
             // 入库失败就把刚复制过去的目录删掉：否则模块目录里会留下一个
@@ -295,9 +308,11 @@ impl ModuleHost {
 
         match manifest.runtime {
             ModuleRuntime::Sidecar => {
-                let backend = manifest.entry.backend.clone().ok_or_else(|| {
-                    AppError::new(4001, "sidecar 模块缺少 entry.backend")
-                })?;
+                let backend = manifest
+                    .entry
+                    .backend
+                    .clone()
+                    .ok_or_else(|| AppError::new(4001, "sidecar 模块缺少 entry.backend"))?;
                 let program = self.resolve_in_module(id, &backend)?;
                 let sidecar = SidecarHandle::spawn(&program, &[])
                     .await
@@ -375,10 +390,7 @@ impl ModuleHost {
             let _ = instance.stop();
         }
         let conn = self.db.lock_ok();
-        let updated = conn.execute(
-            "UPDATE modules SET enabled = 0 WHERE id = ?1",
-            [id],
-        )?;
+        let updated = conn.execute("UPDATE modules SET enabled = 0 WHERE id = ?1", [id])?;
         // 0 行 = 这个 id 根本没装：无提示地「成功」会让用户以为已经禁用/卸载了，
         // 实际库里本来就没有这条记录。
         if updated == 0 {
@@ -402,7 +414,15 @@ impl ModuleHost {
             let enabled: i64 = row.get(4)?;
             let grants_json: String = row.get(5)?;
             let installed_at: i64 = row.get(6)?;
-            Ok((id, name, version, manifest_json, enabled != 0, grants_json, installed_at))
+            Ok((
+                id,
+                name,
+                version,
+                manifest_json,
+                enabled != 0,
+                grants_json,
+                installed_at,
+            ))
         })?;
 
         let instances = self.instances.lock_ok();
@@ -413,7 +433,10 @@ impl ModuleHost {
                 .map_err(|e| AppError::with_details(4001, "模块清单损坏", e.to_string()))?;
             let grants: Vec<Capability> = serde_json::from_str(&grants_json).unwrap_or_default();
             // 未加载的模块统一呈现为已停止；实际运行态由实例表决定。
-            let state = instances.get(&id).map(|i| i.state()).unwrap_or(ModuleState::Stopped);
+            let state = instances
+                .get(&id)
+                .map(|i| i.state())
+                .unwrap_or(ModuleState::Stopped);
             records.push(ModuleRecord {
                 id,
                 name,
@@ -520,11 +543,7 @@ impl ModuleHost {
                 return Err(AppError::with_details(
                     4004,
                     "模块界面文件太大",
-                    format!(
-                        "{} KB，上限 {} KB",
-                        meta.len() / 1024,
-                        MAX_UI_BYTES / 1024
-                    ),
+                    format!("{} KB，上限 {} KB", meta.len() / 1024, MAX_UI_BYTES / 1024),
                 ));
             }
         }
@@ -555,7 +574,9 @@ impl ModuleHost {
     fn load_installed_manifest(&self, id: &ModuleId) -> CommandResult<ModuleManifest> {
         let conn = self.db.lock_ok();
         let json: Option<String> = conn
-            .query_row("SELECT manifest FROM modules WHERE id = ?1", [id], |r| r.get(0))
+            .query_row("SELECT manifest FROM modules WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
             .optional()?;
         let json = json.ok_or_else(|| AppError::with_details(4002, "模块未安装", id))?;
         serde_json::from_str(&json)

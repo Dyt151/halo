@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
+use crate::lock_ext::LockExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
-use crate::lock_ext::LockExt;
 
 /// 一个 sidecar 模块子进程句柄。
 pub struct SidecarHandle {
@@ -43,20 +43,29 @@ impl SidecarHandle {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let line = format!("{}\n", serde_json::to_string(&req).map_err(|e| e.to_string())?);
+        let line = format!(
+            "{}\n",
+            serde_json::to_string(&req).map_err(|e| e.to_string())?
+        );
 
         // 串行化写入与读取，避免并发调用时响应帧互串。
         let mut stdout = self.stdout.lock().await;
         {
             let mut stdin = self.stdin.lock().await;
-            stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
             stdin.flush().await.map_err(|e| e.to_string())?;
         }
 
         let resp = tokio::time::timeout(Duration::from_secs(10), async {
             for _ in 0..32 {
                 let mut buf = String::new();
-                let n = stdout.read_line(&mut buf).await.map_err(|e| e.to_string())?;
+                let n = stdout
+                    .read_line(&mut buf)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if n == 0 {
                     return Err("module process closed stdout".to_string());
                 }

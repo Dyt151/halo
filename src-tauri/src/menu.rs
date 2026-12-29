@@ -83,9 +83,8 @@ fn build_edit_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
 
-    let items: Vec<&dyn IsMenuItem<Wry>> = vec![
-        &undo, &redo, &sep1, &cut, &copy, &paste, &sep2, &select_all,
-    ];
+    let items: Vec<&dyn IsMenuItem<Wry>> =
+        vec![&undo, &redo, &sep1, &cut, &copy, &paste, &sep2, &select_all];
     Submenu::with_items(app, "编辑", true, &items)
 }
 
@@ -106,8 +105,7 @@ fn build_window_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
     let close = PredefinedMenuItem::close_window(app, Some("隐藏窗口"))?;
 
     let sep = PredefinedMenuItem::separator(app)?;
-    let items: Vec<&dyn IsMenuItem<Wry>> =
-        vec![&minimize, &zoom, &sep, &fullscreen, &close];
+    let items: Vec<&dyn IsMenuItem<Wry>> = vec![&minimize, &zoom, &sep, &fullscreen, &close];
     Submenu::with_items(app, "窗口", true, &items)
 }
 

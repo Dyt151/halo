@@ -57,7 +57,12 @@ fn size_bytes_per_variant() {
     assert_eq!(ClipContent::Text("abc".to_string()).size_bytes(), 3);
     assert_eq!(ClipContent::Html("<b>x</b>".to_string()).size_bytes(), 8);
     assert_eq!(
-        ClipContent::Image { path: String::new(), width: 0, height: 0 }.size_bytes(),
+        ClipContent::Image {
+            path: String::new(),
+            width: 0,
+            height: 0
+        }
+        .size_bytes(),
         0
     );
     assert_eq!(
@@ -84,7 +89,10 @@ fn size_bytes_for_image_reads_file_length() {
 #[test]
 fn search_text_strips_html_and_joins_files() {
     assert_eq!(ClipContent::Text("hi".to_string()).search_text(), "hi");
-    assert_eq!(ClipContent::Html("<p>hello <b>world</b></p>".to_string()).search_text(), "hello world");
+    assert_eq!(
+        ClipContent::Html("<p>hello <b>world</b></p>".to_string()).search_text(),
+        "hello world"
+    );
     assert_eq!(
         ClipContent::Files(vec!["/a.txt".to_string(), "/b.txt".to_string()]).search_text(),
         "/a.txt /b.txt"

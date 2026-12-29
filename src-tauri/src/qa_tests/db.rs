@@ -17,7 +17,10 @@ fn temp_db_path() -> std::path::PathBuf {
             .as_nanos(),
         TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    std::env::temp_dir().join(unique).join("data").join("halo.db")
+    std::env::temp_dir()
+        .join(unique)
+        .join("data")
+        .join("halo.db")
 }
 
 #[test]
@@ -36,7 +39,10 @@ fn open_creates_parent_dirs_and_tables() {
     };
 
     for expected in ["clips", "clips_fts", "config", "modules", "sync_state"] {
-        assert!(names.contains(&expected.to_string()), "missing table {expected}, got {names:?}");
+        assert!(
+            names.contains(&expected.to_string()),
+            "missing table {expected}, got {names:?}"
+        );
     }
 
     drop(conn);
@@ -73,7 +79,11 @@ fn reopen_existing_db_is_idempotent() {
     {
         let conn = open(&path).expect("second open should not re-migrate/panic");
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(count >= 5);
     }
@@ -99,7 +109,8 @@ fn fts_trigger_keeps_index_in_sync() {
         .unwrap();
     assert_eq!(n, 1);
 
-    conn.execute("DELETE FROM clips WHERE hash = 'h1'", []).unwrap();
+    conn.execute("DELETE FROM clips WHERE hash = 'h1'", [])
+        .unwrap();
     let n: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM clips_fts WHERE clips_fts MATCH '\"hello\"'",
@@ -122,17 +133,25 @@ fn concurrent_first_open_shares_one_migration() {
     let mut handles = Vec::new();
     for _ in 0..4 {
         let p = path.clone();
-        handles.push(std::thread::spawn(move || open(&p).map(|conn| {
-            drop(conn);
-        })));
+        handles.push(std::thread::spawn(move || {
+            open(&p).map(|conn| {
+                drop(conn);
+            })
+        }));
     }
     for h in handles {
-        h.join().expect("open thread panicked").expect("concurrent open failed");
+        h.join()
+            .expect("open thread panicked")
+            .expect("concurrent open failed");
     }
 
     let conn = open(&path).expect("db should still be usable");
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert!(count >= 5, "got {count} tables");
     drop(conn);

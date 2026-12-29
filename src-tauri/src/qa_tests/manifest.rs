@@ -34,7 +34,10 @@ fn parses_valid_manifest() {
     assert_eq!(m.runtime, ModuleRuntime::Sidecar);
     assert_eq!(m.entry.backend.as_deref(), Some("bin/filee-cli"));
     assert_eq!(m.entry.ui.as_deref(), Some("index.html"));
-    assert_eq!(m.permissions, vec![Capability::ClipboardRead, Capability::ClipboardWrite]);
+    assert_eq!(
+        m.permissions,
+        vec![Capability::ClipboardRead, Capability::ClipboardWrite]
+    );
     assert_eq!(m.contributions.len(), 4);
     assert_eq!(m.lifecycle, Lifecycle::Demand);
 }
@@ -43,7 +46,10 @@ fn parses_valid_manifest() {
 fn contribution_types_are_parsed() {
     let m = parse_manifest(VALID).unwrap();
     assert!(matches!(m.contributions[0], Contribution::Tray { .. }));
-    assert!(matches!(m.contributions[1], Contribution::ClipboardAction { .. }));
+    assert!(matches!(
+        m.contributions[1],
+        Contribution::ClipboardAction { .. }
+    ));
     assert!(matches!(m.contributions[2], Contribution::Shortcut { .. }));
     assert!(matches!(m.contributions[3], Contribution::Settings { .. }));
 }
@@ -51,7 +57,8 @@ fn contribution_types_are_parsed() {
 #[test]
 fn rejects_missing_required_field() {
     // 缺 name 字段。
-    let json = r#"{"schema":1,"id":"com.x.y","version":"1.0.0","min_core":"0.1.0","runtime":"iframe"}"#;
+    let json =
+        r#"{"schema":1,"id":"com.x.y","version":"1.0.0","min_core":"0.1.0","runtime":"iframe"}"#;
     assert!(parse_manifest(json).is_err());
 }
 
@@ -91,10 +98,7 @@ fn rejects_path_traversal_module_id() {
         "com..halo",
     ] {
         let json = VALID.replace("com.halo.filee", evil);
-        assert!(
-            parse_manifest(&json).is_err(),
-            "id 应被拒绝：{evil}"
-        );
+        assert!(parse_manifest(&json).is_err(), "id 应被拒绝：{evil}");
     }
 }
 

@@ -102,7 +102,9 @@ fn patch_merges_only_given_fields() {
 #[test]
 fn patch_rejects_invalid_value() {
     let svc = ConfigService::new(test_db());
-    assert!(svc.patch(serde_json::json!({ "max_items": "not-a-number" })).is_err());
+    assert!(svc
+        .patch(serde_json::json!({ "max_items": "not-a-number" }))
+        .is_err());
 }
 
 #[test]

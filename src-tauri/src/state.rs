@@ -6,7 +6,9 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
 use crate::config::ConfigService;
-use crate::core::clipboard::types::{hash_content, ClipContent, ClipEvent, ClipItem, ContentType, SyncState};
+use crate::core::clipboard::types::{
+    hash_content, ClipContent, ClipEvent, ClipItem, ContentType, SyncState,
+};
 use crate::core::history::HistoryService;
 use crate::core::hotkey::HotkeyManager;
 use crate::core::paste::{PasteOutcome, PasteService};
@@ -128,9 +130,11 @@ impl AppState {
 
                 // 通知前端（clipboard://changed）与进程内总线（history://created）。
                 let _ = self.app.emit(crate::events::CLIPBOARD_CHANGED, &saved);
-                self.bus.publish(crate::events::HISTORY_CREATED, payload.clone());
+                self.bus
+                    .publish(crate::events::HISTORY_CREATED, payload.clone());
                 // 广播给运行中的模块。
-                self.modules.broadcast(crate::events::CLIPBOARD_CHANGED, payload);
+                self.modules
+                    .broadcast(crate::events::CLIPBOARD_CHANGED, payload);
 
                 // 图片/文件入库后同步更新 `~/.halo/recent-media.json`，
                 // 让刘海「最近剪贴」直接引用原文件（零重复落盘、零双倍存储）。

@@ -68,15 +68,13 @@ impl ModuleSender {
 
     /// 发布模块事件到总线（会转发给前端）。
     pub fn publish(&self, topic: &str, payload: Value) {
-        self.bus
-            .publish(&format!("module:{topic}"), payload);
+        self.bus.publish(&format!("module:{topic}"), payload);
     }
 
     /// 模块调用核心能力（经 `CapabilityGate` 校验）。
     pub fn request(&self, method: &str, params: Value) -> CommandResult<Value> {
-        let cap = Capability::required_for_method(method).ok_or_else(|| {
-            AppError::with_details(4003, "不支持的方法", format!("'{method}'"))
-        })?;
+        let cap = Capability::required_for_method(method)
+            .ok_or_else(|| AppError::with_details(4003, "不支持的方法", format!("'{method}'")))?;
         if !self.gate.check(&self.module_id, cap) {
             return Err(AppError::with_details(
                 4003,
@@ -102,11 +100,7 @@ impl ModuleSender {
                     .map_err(|e| AppError::with_details(4003, "写入剪贴板失败", e.to_string()))?;
                 Ok(Value::Null)
             }
-            _ => Err(AppError::with_details(
-                4003,
-                "该能力尚未实现",
-                cap.id(),
-            )),
+            _ => Err(AppError::with_details(4003, "该能力尚未实现", cap.id())),
         }
     }
 }

@@ -66,7 +66,10 @@ fn is_not_found_stderr(stderr: &str) -> bool {
 /// 通过 `security -i` 交互标准输入写入，避免密码暴露在进程 `argv` (`ps`)，
 /// 并用 `halo-b64:` 封装为纯 ASCII，规避非 ASCII 口令被 `security` 转成 hex 的问题。
 pub fn store(account: &str, value: &str) -> Result<(), String> {
-    if account.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"') {
+    if account
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+    {
         return Err("非法钥匙串 account 名称".to_string());
     }
     let encoded = encode_secret(value);
@@ -79,9 +82,8 @@ pub fn store(account: &str, value: &str) -> Result<(), String> {
         .map_err(|e| format!("无法调用钥匙串: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let cmd = format!(
-            "add-generic-password -s \"{SERVICE}\" -a \"{account}\" -w \"{encoded}\" -U\n"
-        );
+        let cmd =
+            format!("add-generic-password -s \"{SERVICE}\" -a \"{account}\" -w \"{encoded}\" -U\n");
         stdin
             .write_all(cmd.as_bytes())
             .map_err(|e| format!("写入钥匙串命令失败: {e}"))?;

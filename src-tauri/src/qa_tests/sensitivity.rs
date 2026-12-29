@@ -46,7 +46,11 @@ fn clean_plain_text() {
 #[test]
 fn clean_for_image_and_files() {
     let det = SensitivityDetector::new();
-    let image = ClipContent::Image { path: "a.png".into(), width: 1, height: 1 };
+    let image = ClipContent::Image {
+        path: "a.png".into(),
+        width: 1,
+        height: 1,
+    };
     assert!(!det.detect(&image).sensitive);
     let files = ClipContent::Files(vec!["/tmp/secret.txt".to_string()]);
     assert!(!det.detect(&files).sensitive);
