@@ -59,7 +59,8 @@ pub fn write_settings_bridge(state: &AppState) {
     #[cfg(target_os = "macos")]
     let keep_awake = crate::core::statusbar::keep_awake_state();
     #[cfg(not(target_os = "macos"))]
-    let keep_awake = serde_json::json!({ "active": false, "remaining_secs": null, "preset_minutes": 0 });
+    let keep_awake =
+        serde_json::json!({ "active": false, "remaining_secs": null, "preset_minutes": 0 });
 
     let snapshot = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -80,7 +81,11 @@ pub fn write_settings_bridge(state: &AppState) {
     let _ = std::fs::create_dir_all(&dir);
     let target = dir.join("settings-bridge.json");
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("settings-bridge.{}.{}.tmp", std::process::id(), seq));
+    let tmp = dir.join(format!(
+        "settings-bridge.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ));
     if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
         if std::fs::write(&tmp, bytes).is_ok() {
             #[cfg(unix)]
@@ -111,7 +116,10 @@ pub fn apply_hotkeys(state: State<'_, AppState>) -> Vec<crate::core::hotkey::Hot
 /// 表里没有的入参仍按完整锚点透传，兼容已有的调用。
 #[cfg(target_os = "macos")]
 const SETTINGS_ANCHORS: &[(&str, &str)] = &[
-    ("accessibility", "com.apple.Accessibility-Settings.extension"),
+    (
+        "accessibility",
+        "com.apple.Accessibility-Settings.extension",
+    ),
     (
         "login-items",
         "com.apple.General-Settings.extension?LoginItems",
@@ -261,11 +269,16 @@ fn canonical(accelerator: &str) -> String {
             other => key = other.to_string(),
         }
     }
-    if key.is_empty() {
+    if key.is_empty() || mods.is_empty() {
+        // 无修饰键返回空串：否则 format 出 "+a"，validate 的 contains('+') 永远成立。
         return String::new();
     }
     mods.sort_unstable();
     mods.dedup();
+    // 只按 Shift 也算裸键（打字即触发），必须含 Control/Option/⌘ 之一。
+    if !mods.iter().any(|m| matches!(*m, "control" | "alt" | "cmd")) {
+        return String::new();
+    }
     format!("{}+{}", mods.join("+"), key)
 }
 

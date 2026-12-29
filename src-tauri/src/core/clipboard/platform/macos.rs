@@ -56,8 +56,7 @@ impl Default for MacClipboardPort {
 
 impl ClipboardPort for MacClipboardPort {
     fn read(&self) -> Result<ClipContent, ClipError> {
-        let mut clipboard =
-            Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
+        let mut clipboard = Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
 
         // 按语义完整度从高到低读取：文件列表 → HTML → 纯文本 → 图片。
         // macOS Finder 复制文件时会附带纯文本文件名，浏览器复制富文本时会附带纯文本回退；
@@ -99,24 +98,22 @@ impl ClipboardPort for MacClipboardPort {
     }
 
     fn write(&self, content: &ClipContent) -> Result<(), ClipError> {
-        let mut clipboard =
-            Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
+        let mut clipboard = Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
         match content {
             ClipContent::Text(text) => clipboard
                 .set_text(text.clone())
                 .map_err(|e| ClipError::Operation(e.to_string())),
             ClipContent::Html(html) => {
                 // 使用完整的去标签纯文本作为回退，不再用 preview(1024) 截断并抹掉换行。
-                let fallback = crate::core::clipboard::types::ClipContent::Html(html.clone())
-                    .search_text();
+                let fallback =
+                    crate::core::clipboard::types::ClipContent::Html(html.clone()).search_text();
                 clipboard
                     .set_html(html.clone(), Some(fallback))
                     .map_err(|e| ClipError::Operation(e.to_string()))
             }
             // 文件列表：写入 NSPasteboard 文件 URL 列表（多文件粘贴）。
             ClipContent::Files(files) => {
-                let paths: Vec<&std::path::Path> =
-                    files.iter().map(std::path::Path::new).collect();
+                let paths: Vec<&std::path::Path> = files.iter().map(std::path::Path::new).collect();
                 clipboard
                     .set()
                     .file_list(&paths)

@@ -323,12 +323,17 @@ pub fn reveal_path(path: String) -> CommandResult<()> {
     }
     let p = std::path::Path::new(trimmed);
     if !p.exists() {
-        return Err(AppError::with_details(9107, "路径不存在", trimmed.to_string()));
+        return Err(AppError::with_details(
+            9107,
+            "路径不存在",
+            trimmed.to_string(),
+        ));
     }
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("/usr/bin/open");
-        if p.is_file() {
+        // .app 是目录但 open 会直接启动它；reveal 语义必须 -R 在 Finder 中定位。
+        if p.is_file() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
             cmd.arg("-R");
         }
         cmd.arg(p);

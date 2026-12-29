@@ -51,8 +51,8 @@ fn statusbar_defaults_when_field_missing() {
 /// 旧配置里只有 `glyph_volume_dots`：照样映射到新的 `glyph_volume`。
 #[test]
 fn statusbar_accepts_the_legacy_volume_dots_key() {
-    let config: Config = serde_json::from_str(r#"{"statusbar":{"glyph_volume_dots":false}}"#)
-        .expect("旧字段可解析");
+    let config: Config =
+        serde_json::from_str(r#"{"statusbar":{"glyph_volume_dots":false}}"#).expect("旧字段可解析");
     assert!(!config.statusbar.glyph_volume);
     assert!(!config.statusbar.glyph_options().volume);
 }

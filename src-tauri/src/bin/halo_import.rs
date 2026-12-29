@@ -55,7 +55,9 @@ fn main() {
     if fix_image_sizes {
         match history.backfill_image_sizes() {
             Ok((fixed_sizes, fixed_dims)) => {
-                println!("图片记录回填完成：size_bytes {fixed_sizes} 条，width/height {fixed_dims} 条");
+                println!(
+                    "图片记录回填完成：size_bytes {fixed_sizes} 条，width/height {fixed_dims} 条"
+                );
             }
             Err(e) => {
                 eprintln!("回填失败：{e}");
@@ -80,7 +82,11 @@ fn main() {
                 summary.clips,
                 summary.merged,
                 summary.skipped,
-                if replace { "（--replace 模式：按时间原位更新）" } else { "" },
+                if replace {
+                    "（--replace 模式：按时间原位更新）"
+                } else {
+                    ""
+                },
             );
             for e in &summary.errors {
                 eprintln!("  ! {e}");

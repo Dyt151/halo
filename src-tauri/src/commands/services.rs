@@ -17,9 +17,7 @@ pub fn finder_integration_status() -> FinderIntegrationStatus {
 /// 内部要跑 `pluginkit`（注册 / 启用系统扩展，典型耗时几百毫秒）：
 /// 放在主线程上就是一次可感知的卡顿 + 开关回弹延迟，因此换到阻塞线程池。
 #[tauri::command]
-pub async fn set_finder_extension_enabled(
-    enabled: bool,
-) -> CommandResult<FinderIntegrationStatus> {
+pub async fn set_finder_extension_enabled(enabled: bool) -> CommandResult<FinderIntegrationStatus> {
     tauri::async_runtime::spawn_blocking(move || {
         services::set_extension_enabled(enabled).map_err(|message| AppError::new(9105, message))
     })

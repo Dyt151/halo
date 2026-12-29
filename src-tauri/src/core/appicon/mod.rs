@@ -93,10 +93,8 @@ mod macos {
     }
 
     unsafe impl Encode for CGPoint {
-        const ENCODING: Encoding = Encoding::Struct(
-            "CGPoint",
-            &[Encoding::Double, Encoding::Double],
-        );
+        const ENCODING: Encoding =
+            Encoding::Struct("CGPoint", &[Encoding::Double, Encoding::Double]);
     }
     unsafe impl RefEncode for CGPoint {
         const ENCODING_REF: Encoding = <CGPoint as Encode>::ENCODING;
@@ -110,10 +108,8 @@ mod macos {
     }
 
     unsafe impl Encode for CGSize {
-        const ENCODING: Encoding = Encoding::Struct(
-            "CGSize",
-            &[Encoding::Double, Encoding::Double],
-        );
+        const ENCODING: Encoding =
+            Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
     }
     unsafe impl RefEncode for CGSize {
         const ENCODING_REF: Encoding = <CGSize as Encode>::ENCODING;
@@ -129,10 +125,7 @@ mod macos {
     unsafe impl Encode for CGRect {
         const ENCODING: Encoding = Encoding::Struct(
             "CGRect",
-            &[
-                <CGPoint as Encode>::ENCODING,
-                <CGSize as Encode>::ENCODING,
-            ],
+            &[<CGPoint as Encode>::ENCODING, <CGSize as Encode>::ENCODING],
         );
     }
     unsafe impl RefEncode for CGRect {
@@ -205,8 +198,8 @@ mod macos {
             pixelsHigh: edge,
             bitsPerSample: 8isize,
             samplesPerPixel: 4isize,
-            hasAlpha: true,
-            isPlanar: false,
+            hasAlpha: objc2::runtime::Bool::YES,
+            isPlanar: objc2::runtime::Bool::NO,
             colorSpaceName: cs_name,
             bytesPerRow: 0isize,
             bitsPerPixel: 32isize
@@ -219,6 +212,7 @@ mod macos {
         let ctx: *mut AnyObject =
             msg_send![class!(NSGraphicsContext), graphicsContextWithBitmapImageRep: rep];
         if ctx.is_null() {
+            let _: () = msg_send![rep, release];
             return None;
         }
         let previous: *mut AnyObject = msg_send![class!(NSGraphicsContext), currentContext];
@@ -233,7 +227,10 @@ mod macos {
         let _: () = msg_send![image, drawInRect: rect];
         let _: () = msg_send![class!(NSGraphicsContext), setCurrentContext: previous];
 
-        rep_to_png(rep)
+        let png = rep_to_png(rep);
+        // alloc/init 的 rep 是自有引用（+1），不释放每个新图标泄漏一个位图。
+        let _: () = msg_send![rep, release];
+        png
     }
 
     /// 将 NSBitmapImageRep 导出为 PNG 字节。

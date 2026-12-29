@@ -215,7 +215,12 @@ impl ClipboardMonitor {
     ///
     /// 配置页改「剪贴板监控」或轮询间隔后调用：间隔变化需要换一个轮询任务，
     /// 否则 `tokio::time::interval` 的周期还是旧值。
-    pub fn apply(&self, tx: mpsc::UnboundedSender<ClipEvent>, poll_interval_ms: u64, enabled: bool) {
+    pub fn apply(
+        &self,
+        tx: mpsc::UnboundedSender<ClipEvent>,
+        poll_interval_ms: u64,
+        enabled: bool,
+    ) {
         if !enabled {
             self.stop();
             return;

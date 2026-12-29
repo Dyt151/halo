@@ -52,6 +52,11 @@ unsafe fn from_ns(obj: *mut AnyObject) -> Option<String> {
     if obj.is_null() {
         return None;
     }
+    // 第三方 Info.plist 字段不保证是 NSString：非字符串直接发 UTF8String 会崩。
+    let is_string: Bool = msg_send![obj, isKindOfClass: class!(NSString)];
+    if !bool::from(is_string) {
+        return None;
+    }
     let utf8: *const c_char = msg_send![obj, UTF8String];
     if utf8.is_null() {
         return None;
@@ -294,13 +299,23 @@ pub fn installed() -> Vec<AppInfo> {
     // 过期了：先给旧数据（这一句还是要立刻执行），另起一线程换新，下次调用生效。
     drop(cache);
     if !REFRESHING.swap(true, Ordering::SeqCst) {
-        std::thread::spawn(|| {
+        // RAII 复位：scan panic 时 REFRESHING 也不会永久卡 true。
+        struct RefreshGuard;
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                REFRESHING.store(false, Ordering::SeqCst);
+            }
+        }
+        let spawned = std::thread::Builder::new().spawn(|| {
+            let _guard = RefreshGuard;
             let scanned = scan();
             if let Ok(mut guard) = CACHE.lock() {
                 *guard = Some((now_ms(), scanned));
             }
-            REFRESHING.store(false, Ordering::SeqCst);
         });
+        if spawned.is_err() {
+            REFRESHING.store(false, Ordering::SeqCst);
+        }
     }
     current
 }
@@ -347,14 +362,6 @@ pub fn quit(query: &str) -> Result<Located, String> {
     };
     let terminated = {
         let _pool = unsafe { Pool::new() };
-        let langs: *mut AnyObject = unsafe {
-            let item = ns_string("zh-Hans");
-            msg_send![class!(NSArray), arrayWithObjects: &item count: 1usize]
-        };
-        unsafe {
-            let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
-            let _: () = msg_send![defaults, setObject: langs forKey: ns_string("AppleLanguages")];
-        }
         unsafe {
             let apps: *mut AnyObject = msg_send![
                 class!(NSRunningApplication),

@@ -68,11 +68,10 @@ pub async fn copy_clip_ocr(state: State<'_, AppState>, id: i64) -> CommandResult
     let text = if let Some(existing) = cached {
         existing
     } else {
-        let recognized = tauri::async_runtime::spawn_blocking(move || {
-            crate::core::ocr::recognize_file(&path)
-        })
-        .await
-        .map_err(AppError::internal)?;
+        let recognized =
+            tauri::async_runtime::spawn_blocking(move || crate::core::ocr::recognize_file(&path))
+                .await
+                .map_err(AppError::internal)?;
         let Some(text) = recognized else {
             return Ok(String::new());
         };
@@ -129,7 +128,9 @@ pub fn pin_image_to_screen(
 
 /// 贴图窗口挂载时读取自己对应的图片/文字元数据。
 #[tauri::command]
-pub fn get_pin_image(window: tauri::WebviewWindow) -> CommandResult<crate::window::PinImagePayload> {
+pub fn get_pin_image(
+    window: tauri::WebviewWindow,
+) -> CommandResult<crate::window::PinImagePayload> {
     crate::window::get_pin_payload(window.label())
         .ok_or_else(|| AppError::new(1005, "找不到贴图数据"))
 }
@@ -141,8 +142,7 @@ pub fn resize_pin_window(
     width: f64,
     height: f64,
 ) -> CommandResult<()> {
-    crate::window::resize_pin_window(&window, width, height)
-        .map_err(|msg| AppError::new(1006, msg))
+    crate::window::resize_pin_window(&window, width, height).map_err(|msg| AppError::new(1006, msg))
 }
 
 /// 关闭当前贴图窗口并释放元数据。
@@ -201,11 +201,10 @@ pub async fn copy_pin_ocr(
         return Err(AppError::new(1004, "仅图片贴图支持提取图中文字"));
     }
     let path = payload.path.clone();
-    let recognized = tauri::async_runtime::spawn_blocking(move || {
-        crate::core::ocr::recognize_file(&path)
-    })
-    .await
-    .map_err(|e| AppError::internal(e))?;
+    let recognized =
+        tauri::async_runtime::spawn_blocking(move || crate::core::ocr::recognize_file(&path))
+            .await
+            .map_err(|e| AppError::internal(e))?;
     let Some(text) = recognized else {
         return Ok(String::new());
     };
@@ -248,7 +247,8 @@ pub fn pin_ask_ai(window: tauri::WebviewWindow) -> CommandResult<()> {
         if text.trim().is_empty() {
             return Err(AppError::new(1004, "便签内容为空"));
         }
-        let prompt = format!("请用简洁清晰的中文解读下面这段内容（直接给结论，不要客套）：\n\n{text}");
+        let prompt =
+            format!("请用简洁清晰的中文解读下面这段内容（直接给结论，不要客套）：\n\n{text}");
         crate::core::snap::ask_ai_popup("Gemini · 贴图", &prompt, 0.0, 0.0);
         return Ok(());
     }
@@ -313,7 +313,9 @@ pub fn ask_ai_clip(state: State<'_, AppState>, id: i64) -> CommandResult<()> {
             if trimmed.is_empty() {
                 return Err(AppError::new(1004, "文本内容为空"));
             }
-            let prompt = format!("请用简洁清晰的中文解读下面这段内容（直接给结论，不要客套）：\n\n{trimmed}");
+            let prompt = format!(
+                "请用简洁清晰的中文解读下面这段内容（直接给结论，不要客套）：\n\n{trimmed}"
+            );
             crate::core::snap::ask_ai_popup("Gemini · 剪贴板", &prompt, 0.0, 0.0);
             Ok(())
         }
@@ -323,7 +325,9 @@ pub fn ask_ai_clip(state: State<'_, AppState>, id: i64) -> CommandResult<()> {
             if trimmed.is_empty() {
                 return Err(AppError::new(1004, "内容为空"));
             }
-            let prompt = format!("请用简洁清晰的中文解读下面这段内容（直接给结论，不要客套）：\n\n{trimmed}");
+            let prompt = format!(
+                "请用简洁清晰的中文解读下面这段内容（直接给结论，不要客套）：\n\n{trimmed}"
+            );
             crate::core::snap::ask_ai_popup("Gemini · 剪贴板", &prompt, 0.0, 0.0);
             Ok(())
         }
