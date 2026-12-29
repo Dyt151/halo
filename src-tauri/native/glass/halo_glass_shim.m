@@ -1,18 +1,26 @@
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
+#include <math.h>
 
 // 在 macOS 26+ 上给指定 NSWindow 垫一层原生液态玻璃（NSGlassEffectView）。
 // 成功返回 1；低版本系统不存在该类或窗口无效时返回 0（由 Rust 回退到 NSVisualEffectView）。
 int halo_apply_liquid_glass(void *ns_window_ptr, double radius, int interactive) {
-    if (ns_window_ptr == NULL) {
+    if (ns_window_ptr == NULL || !isfinite(radius)) {
         return 0;
     }
+    if (radius < 0) {
+        radius = 0;
+    }
     @autoreleasepool {
+      @try {
         Class glassCls = NSClassFromString(@"NSGlassEffectView");
-        if (glassCls == Nil) {
+        if (glassCls == Nil || ![glassCls isSubclassOfClass:[NSView class]]) {
             return 0;
         }
         NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
+        if (![window isKindOfClass:[NSWindow class]]) {
+            return 0;
+        }
         NSView *contentView = window.contentView;
         if (!contentView) {
             return 0;
@@ -50,5 +58,9 @@ int halo_apply_liquid_glass(void *ns_window_ptr, double radius, int interactive)
         contentView.wantsLayer = YES;
         [contentView addSubview:glass positioned:NSWindowBelow relativeTo:nil];
         return 1;
+      } @catch (NSException *exception) {
+        // 私有类行为随系统版本变化，异常绝不能穿过 C ABI 边界
+        return 0;
+      }
     }
 }

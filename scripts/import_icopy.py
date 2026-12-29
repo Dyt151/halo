@@ -171,7 +171,8 @@ def lzfse_decompress(raw: bytes) -> bytes | None:
         src = ctypes.create_string_buffer(raw, len(raw))
         dst = ctypes.create_string_buffer(cap)
         n = lib.compression_decode_buffer(dst, cap, src, len(raw), None, COMPRESSION_LZFSE)
-        if n:
+        # n == cap 说明缓冲区可能刚好装满（截断），必须换更大 cap 重试，不能当成功返回。
+        if n and n < cap:
             return dst.raw[:n]
     return None
 

@@ -13,9 +13,9 @@ use objc2::{class, msg_send};
 /// NSAlert 的第一个按钮返回值。
 #[cfg(target_os = "macos")]
 const NS_ALERT_FIRST_BUTTON: i64 = 1000;
-/// NSAlert 的警告图标（`NSAlertStyleWarning`）。
+/// NSAlert 的警告样式（`NSAlertStyleWarning`，类型是 NSUInteger 不是 NSInteger）。
 #[cfg(target_os = "macos")]
-const NS_WARNING: i64 = 0;
+const NS_WARNING: usize = 0;
 
 #[cfg(target_os = "macos")]
 fn nsstring(value: &str) -> *mut AnyObject {

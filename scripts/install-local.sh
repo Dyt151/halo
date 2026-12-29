@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 本机安装：把构建产物装进 /Applications/开源软件，并按正确顺序重签。
+# 本机安装：把构建产物装进 /Applications，并按正确顺序重签。
 #
 # 为什么需要这个脚本：
 # Finder 扩展（.appex）必须带着 com.apple.security.app-sandbox 才能被
@@ -7,7 +7,7 @@
 # 用不带 entitlements 的签名覆盖掉扩展，表现为「Finder 扩展未启用」但
 # 界面上没有任何错误。这里先签 appex、再签宿主，并在结尾校验。
 #
-# 机器上只允许有一份 Halo.app：装在 /Applications/开源软件，每次安装先把
+# 机器上只允许有一份 Halo.app：装在 /Applications，每次安装先把
 # 旧的那份退掉、注销、删掉。构建产物（target/release/bundle/macos）原地
 # 留着不动，只从 LaunchServices 注销，否则启动台里会数出第二个、第三个 Halo。
 #
@@ -16,13 +16,13 @@
 #   scripts/install-local.sh
 # 可选环境变量：
 #   CODESIGN_IDENTITY  签名身份，默认 ad-hoc（"-"）
-#   HALO_INSTALL_DIR   安装目录，默认 /Applications/开源软件
+#   HALO_INSTALL_DIR   安装目录，默认 /Applications
 #   RESTART_FINDER=1   安装后自动重启 Finder
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_APP="$ROOT/src-tauri/target/release/bundle/macos/Halo.app"
-DEST_DIR="${HALO_INSTALL_DIR:-/Applications/开源软件}"
+DEST_DIR="${HALO_INSTALL_DIR:-/Applications}"
 DEST_APP="$DEST_DIR/Halo.app"
 EXT_REL="Contents/PlugIns/HaloFinderExtension.appex"
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then

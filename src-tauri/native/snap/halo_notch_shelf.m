@@ -154,6 +154,14 @@ static BOOL HaloPathIsImage(NSString *path) {
 
 static NSImage *HaloGenerateThumbnail(NSString *path) {
     if (path.length == 0) return nil;
+    // lockFocus / NSWorkspace iconForFile 不是线程安全的，后台队列调用时切回主线程生成
+    if (![NSThread isMainThread]) {
+        __block NSImage *result = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            result = HaloGenerateThumbnail(path);
+        });
+        return result;
+    }
     @autoreleasepool {
         if (HaloPathIsImage(path)) {
             NSURL *url = [NSURL fileURLWithPath:path];
@@ -195,7 +203,8 @@ static NSImage *HaloGenerateThumbnail(NSString *path) {
                 }
             }
         }
-        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
+        // iconForFile 可能返回共享缓存图，copy 后再改尺寸，避免污染全局图标
+        NSImage *icon = [[[NSWorkspace sharedWorkspace] iconForFile:path] copy];
         icon.size = NSMakeSize(42.0, 42.0);
         return icon;
     }
@@ -232,7 +241,8 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         [[NSFileManager defaultManager] createDirectoryAtPath:stagingDir withIntermediateDirectories:YES attributes:nil error:nil];
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HHmmss";
-        NSString *name = [NSString stringWithFormat:@"图片_%@.png", [df stringFromDate:[NSDate date]]];
+        NSString *name = [NSString stringWithFormat:@"图片_%@_%@.png",
+                          [df stringFromDate:[NSDate date]], [[NSUUID UUID] UUIDString]];
         NSString *dest = [stagingDir stringByAppendingPathComponent:name];
         if ([imgData writeToFile:dest atomically:YES]) {
             [urls addObject:[NSURL fileURLWithPath:dest]];
@@ -1002,7 +1012,8 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     // 1. 优先识别 iPhone「扫描文稿」回传的 PDF
     NSData *pdfData = [pboard dataForType:NSPasteboardTypePDF];
     if (pdfData.length > 0) {
-        NSString *dest = [stagingDir stringByAppendingPathComponent:[NSString stringWithFormat:@"iPhone扫描_%@.pdf", stamp]];
+        NSString *dest = [stagingDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"iPhone扫描_%@_%@.pdf", stamp, [[NSUUID UUID] UUIDString]]];
         if ([pdfData writeToFile:dest atomically:YES]) {
             [self.delegate shelfDidReceiveContinuityFile:dest isImage:NO];
             return YES;
@@ -1020,7 +1031,8 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         }
     }
     if (pngData.length > 0) {
-        NSString *dest = [stagingDir stringByAppendingPathComponent:[NSString stringWithFormat:@"iPhone拍照_%@.png", stamp]];
+        NSString *dest = [stagingDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"iPhone拍照_%@_%@.png", stamp, [[NSUUID UUID] UUIDString]]];
         if ([pngData writeToFile:dest atomically:YES]) {
             [self.delegate shelfDidReceiveContinuityFile:dest isImage:YES];
             return YES;
@@ -1265,40 +1277,45 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 - (void)onScreenChanged:(NSNotification *)note {
     if (!_enabled) return;
     [self repositionHotspot];
+    _hotspotPanel.ignoresMouseEvents = _suppressed;
     if (_shelfOpen) [self closeShelfAnimated:NO];
 }
 
+/// 按 _enabled/_suppressed 两标志统一推导热区面板状态，避免「抑制中启用、解除抑制后
+/// 面板从未 orderFront」之类的状态不一致；重复调用幂等。
+- (void)applyEnabledSuppressedState {
+    if (!_enabled) {
+        [_hotspotPanel orderOut:nil];
+        return;
+    }
+    [self ensurePanels];
+    [self repositionHotspot];
+    _hotspotPanel.ignoresMouseEvents = _suppressed;
+    [_hotspotPanel orderFrontRegardless];
+}
+
 - (void)setEnabled:(BOOL)enabled {
-    if (_enabled == enabled) return;
     _enabled = enabled;
     if (enabled) {
-        [self ensurePanels];
-        [self repositionHotspot];
-        if (!_suppressed) {
-            [_hotspotPanel orderFrontRegardless];
-        }
+        [self applyEnabledSuppressedState];
         [self startCleanupTimer];
     } else {
         [self stopCleanupTimer];
         [self closeShelfAnimated:NO];
-        [_hotspotPanel orderOut:nil];
+        [self applyEnabledSuppressedState];
     }
 }
 
 - (void)setSuppressed:(BOOL)suppressed {
-    if (_suppressed == suppressed) return;
     _suppressed = suppressed;
-    if (!_enabled) return;
-    if (suppressed) {
-        _hotspotPanel.ignoresMouseEvents = YES;
-        if (_shelfOpen) [self closeShelfAnimated:NO];
-    } else {
-        _hotspotPanel.ignoresMouseEvents = NO;
-    }
+    if (suppressed && _shelfOpen) [self closeShelfAnimated:NO];
+    [self applyEnabledSuppressedState];
 }
 
 - (void)stop {
     _enabled = NO;
+    _suppressed = NO;
+    _hotspotPanel.ignoresMouseEvents = NO;
     [self stopCleanupTimer];
     [self removeDismissMonitors];
     [_dragCloseTimer invalidate];
@@ -1843,7 +1860,9 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     }
     if (pngData.length == 0) return;
 
-    NSString *tmpPath = [cloudDir stringByAppendingPathComponent:@".latest_album.tmp"];
+    // 临时名带 UUID，避免并发同步互相覆盖同一临时文件
+    NSString *tmpPath = [cloudDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".latest_album_%@.tmp", [[NSUUID UUID] UUIDString]]];
     NSString *dstPath = [cloudDir stringByAppendingPathComponent:@"最新截图.png"];
     if ([pngData writeToFile:tmpPath atomically:YES]) {
         [fm removeItemAtPath:dstPath error:nil];
@@ -1865,11 +1884,13 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         listTask.arguments = @[@"list"];
         NSPipe *pipe = [NSPipe pipe];
         listTask.standardOutput = pipe;
-        listTask.standardError = [NSPipe pipe];
+        // stderr 无人读取时管道填满会阻塞子进程，直接丢弃
+        listTask.standardError = [NSFileHandle fileHandleWithNullDevice];
         NSString *matchedShortcut = nil;
         if ([listTask launchAndReturnError:nil]) {
-            [listTask waitUntilExit];
+            // 必须先读到 EOF 再 waitUntilExit：输出超过管道缓冲时先 wait 会死锁
             NSData *outData = [[pipe fileHandleForReading] readDataToEndOfFile];
+            [listTask waitUntilExit];
             NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] ?: @"";
             NSArray<NSString *> *lines = [outStr componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
             NSArray<NSString *> *candidates = @[@"发到共享相簿", @"Halo发到共享相簿", @"Halo共享相簿"];

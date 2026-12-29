@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 extern void halo_native_notify(const char *title_utf8, const char *body_utf8);
 extern void halo_native_log(const char *msg_utf8);
@@ -125,6 +126,7 @@ static AXUIElementRef GMiniFindMiniChatWindow(AXUIElementRef axApp) {
 }
 
 static BOOL GMiniPressMenuItem(AXUIElementRef axApp, NSArray<NSString *> *titles) {
+    if (!axApp) return NO;
     CFTypeRef mbVal = NULL;
     if (AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute, &mbVal) != kAXErrorSuccess || !mbVal) return NO;
     AXUIElementRef mb = (AXUIElementRef)mbVal;
@@ -184,10 +186,41 @@ static void GMiniRestorePasteboard(NSPasteboard *pb, NSArray<NSDictionary<NSStri
     [pb writeObjects:items];
 }
 
+// AI 分发必须串行：并发分发会在同一输入框/剪贴板上交错盲发 ⌘V、回车，互相串话甚至误发。
+static dispatch_queue_t GMiniDispatchQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.halo.gemini-minichat", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+// 盲发按键（⌘V/回车）只会落到当前前台 App；发送前必须确认前台仍是 Gemini，
+// 否则用户中途切走时按键会打进别的 App（回车甚至可能在聊天软件里误发消息）。
+static BOOL GMiniFrontmostIsPID(pid_t pid) {
+    return pid > 0 && [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier == pid;
+}
+
+// 非 PNG 图片（JPEG/HEIC/WebP 等）先转 PNG 再标 NSPasteboardTypePNG，
+// 否则把原始字节错标成 PNG，目标 App 读到的是一张坏图。转不了返回 nil。
+static NSData *GMiniEnsurePNGData(NSData *data) {
+    if (data.length == 0) return nil;
+    static const uint8_t kPNGMagic[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (data.length >= sizeof(kPNGMagic) && memcmp(data.bytes, kPNGMagic, sizeof(kPNGMagic)) == 0) {
+        return data;
+    }
+    NSImage *img = [[NSImage alloc] initWithData:data];
+    NSData *tiff = img ? [img TIFFRepresentation] : nil;
+    NSBitmapImageRep *rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    return png.length > 0 ? png : nil;
+}
+
 // ── 核心：打开 Gemini 原生迷你对话小屏并投递问题（文本或图片+文本） ─────────
 
 static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(GMiniDispatchQueue(), ^{
         if (!AXIsProcessTrusted()) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 halo_native_notify("Halo AI", "需要「辅助功能」权限才能调用 Gemini 迷你对话。");
@@ -231,7 +264,17 @@ static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
             return;
         }
 
-        AXUIElementRef axApp = AXUIElementCreateApplication(app.processIdentifier);
+        pid_t geminiPID = app.processIdentifier;
+        AXUIElementRef axApp = AXUIElementCreateApplication(geminiPID);
+        if (!axApp) {
+            // AXUIElementCreateApplication 失败返回 NULL，后续 CFRelease(NULL) 会直接崩溃
+            dispatch_async(dispatch_get_main_queue(), ^{
+                halo_native_notify("Halo AI", "无法连接 Gemini.app 的辅助功能接口。");
+            });
+            return;
+        }
+        // Gemini 卡死时 AX 调用默认要等数秒；分发在串行队列上，一次卡死会堵住后面所有请求
+        AXUIElementSetMessagingTimeout(axApp, 1.0f);
 
         // 2. 触发 Gemini 原生「打开迷你对话」（冷启动时菜单栏可能滞后几百毫秒，持续重试直到菜单就绪）
         AXUIElementRef miniWin = GMiniFindMiniChatWindow(axApp);
@@ -323,7 +366,13 @@ static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
         // 7. 如有截图，先用瞬时剪贴板 ⌘V 附上图片，再还原原剪贴板
         if (optionalPngData.length > 0) {
             __block NSArray *savedPb = nil;
+            __block BOOL didPasteImage = NO;
             dispatch_sync(dispatch_get_main_queue(), ^{
+                // 前台已不是 Gemini 时绝不盲发 ⌘V，避免把截图贴进用户刚切过去的 App
+                if (!GMiniFrontmostIsPID(geminiPID)) {
+                    halo_native_log("gemini_minichat: frontmost app changed, skip image paste");
+                    return;
+                }
                 NSPasteboard *pb = [NSPasteboard generalPasteboard];
                 savedPb = GMiniSnapshotPasteboard(pb);
                 [pb clearContents];
@@ -332,11 +381,14 @@ static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
                 [imgItem setData:[NSData data] forType:kTransientType];
                 [pb writeObjects:@[imgItem]];
                 GMiniPostKey(9 /* V */, kCGEventFlagMaskCommand);
+                didPasteImage = YES;
             });
-            usleep(320000);
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                GMiniRestorePasteboard([NSPasteboard generalPasteboard], savedPb);
-            });
+            if (didPasteImage) {
+                usleep(320000);
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    GMiniRestorePasteboard([NSPasteboard generalPasteboard], savedPb);
+                });
+            }
         }
 
         // 8. 直接写入提示词（零剪贴板污染）
@@ -345,7 +397,13 @@ static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
             if (setErr != kAXErrorSuccess) {
                 // 极少数场景回退瞬时粘贴
                 __block NSArray *savedPb = nil;
+                __block BOOL didPasteText = NO;
                 dispatch_sync(dispatch_get_main_queue(), ^{
+                    // 同上：前台已变就不盲发 ⌘V，宁可不填也不能贴错 App
+                    if (!GMiniFrontmostIsPID(geminiPID)) {
+                        halo_native_log("gemini_minichat: frontmost app changed, skip text paste");
+                        return;
+                    }
                     NSPasteboard *pb = [NSPasteboard generalPasteboard];
                     savedPb = GMiniSnapshotPasteboard(pb);
                     [pb clearContents];
@@ -354,11 +412,14 @@ static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
                     [txtItem setData:[NSData data] forType:kTransientType];
                     [pb writeObjects:@[txtItem]];
                     GMiniPostKey(9 /* V */, kCGEventFlagMaskCommand);
+                    didPasteText = YES;
                 });
-                usleep(180000);
-                dispatch_sync(dispatch_get_main_queue(), ^{
-                    GMiniRestorePasteboard([NSPasteboard generalPasteboard], savedPb);
-                });
+                if (didPasteText) {
+                    usleep(180000);
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        GMiniRestorePasteboard([NSPasteboard generalPasteboard], savedPb);
+                    });
+                }
             }
         }
         CFRelease(ta);
@@ -385,7 +446,13 @@ static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
         }
         if (!sent) {
             dispatch_sync(dispatch_get_main_queue(), ^{
-                GMiniPostKey(36 /* Return */, 0);
+                // 回车是盲发：前台已不是 Gemini 时绝不发送，避免在别的 App 里误触发回车
+                if (GMiniFrontmostIsPID(geminiPID)) {
+                    GMiniPostKey(36 /* Return */, 0);
+                } else {
+                    halo_native_log("gemini_minichat: frontmost app changed, skip Return fallback");
+                    halo_native_notify("Halo AI", "Gemini 不在前台，问题已填入但未自动发送。");
+                }
             });
         }
 
@@ -472,9 +539,12 @@ static BOOL HaloTextIsMostlyChinese(NSString *text) {
         @try {
             SEL sel = NSSelectorFromString(@"popoverDidClose:");
             if ([vc respondsToSelector:sel]) {
+                // NSPopoverDelegate 的 popoverDidClose: 参数是 NSNotification（object 为 popover），
+                // 直接传 NSPopover 本身类型不对，私有 VC 若读 notification.object/userInfo 会误判甚至崩溃
+                NSNotification *note = [NSNotification notificationWithName:NSPopoverDidCloseNotification object:pop];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                [vc performSelector:sel withObject:pop];
+                [vc performSelector:sel withObject:note];
 #pragma clang diagnostic pop
             }
         } @catch (__unused NSException *ex) {}
@@ -489,16 +559,16 @@ static BOOL HaloTextIsMostlyChinese(NSString *text) {
     halo_native_log("apple_translate: popoverDidClose");
     [self removeMonitors];
     NSViewController *vc = _vc;
-    NSPopover *pop = _popover;
     _vc = nil;
     _popover = nil;
     if (vc) {
         @try {
             SEL sel = NSSelectorFromString(@"popoverDidClose:");
             if ([vc respondsToSelector:sel]) {
+                // 转发原始 NSNotification，参数类型与 NSPopoverDelegate 约定一致
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                [vc performSelector:sel withObject:pop];
+                [vc performSelector:sel withObject:notification];
 #pragma clang diagnostic pop
             }
         } @catch (__unused NSException *ex) {}
@@ -672,50 +742,81 @@ static BOOL HaloIsTempAIShotInPins(NSString *path) {
 void halo_ai_popup_ask(const char *title_utf8, const char *prompt_utf8, double x, double y) {
     (void)title_utf8; (void)x; (void)y;
     if (!prompt_utf8 || prompt_utf8[0] == '\0') return;
-    @autoreleasepool {
-        NSString *prompt = [NSString stringWithUTF8String:prompt_utf8];
-        if (prompt.length == 0) return;
-        GMiniDispatch(prompt, nil);
+    // C 入口绝不能让 ObjC 异常穿过 FFI 边界（Rust 侧无法展开，会直接 abort）
+    @try {
+        @autoreleasepool {
+            NSString *prompt = [NSString stringWithUTF8String:prompt_utf8];
+            if (prompt.length == 0) return; // 非法 UTF-8 时 prompt 为 nil，length 为 0
+            GMiniDispatch(prompt, nil);
+        }
+    } @catch (NSException *ex) {
+        halo_native_log([[NSString stringWithFormat:@"halo_ai_popup_ask exception: %@", ex.reason] UTF8String] ?: "halo_ai_popup_ask exception");
     }
 }
 
 void halo_ai_popup_ask_image(const char *png_path_utf8, const char *prompt_utf8) {
     if (!png_path_utf8 || png_path_utf8[0] == '\0') return;
-    @autoreleasepool {
-        NSString *path = [NSString stringWithUTF8String:png_path_utf8];
-        if (path.length == 0) return;
-        NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0')
-            ? ([NSString stringWithUTF8String:prompt_utf8] ?: @"请帮我解读这张截图里的内容：")
-            : @"请帮我解读这张截图里的内容：";
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSData *png = [NSData dataWithContentsOfFile:path];
-            // 仅清理 Halo 自己落在 ~/.halo/pins/ai_shot_*.png 里的截图临时文件，绝不误删用户任意同名文件
-            if (HaloIsTempAIShotInPins(path)) {
-                [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-            }
-            if (png.length == 0) return;
-            GMiniDispatch(prompt, png);
-        });
+    @try {
+        @autoreleasepool {
+            NSString *path = [NSString stringWithUTF8String:png_path_utf8];
+            if (path.length == 0) return; // 非法 UTF-8 时 path 为 nil
+            NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0')
+                ? ([NSString stringWithUTF8String:prompt_utf8] ?: @"请帮我解读这张截图里的内容：")
+                : @"请帮我解读这张截图里的内容：";
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @try {
+                    NSData *raw = [NSData dataWithContentsOfFile:path];
+                    // 仅清理 Halo 自己落在 ~/.halo/pins/ai_shot_*.png 里的截图临时文件，绝不误删用户任意同名文件
+                    if (HaloIsTempAIShotInPins(path)) {
+                        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+                    }
+                    if (raw.length == 0) return;
+                    // 入口名虽叫 png_path，实际可能是 JPEG/HEIC；统一转 PNG 再投递，避免错标类型
+                    NSData *png = GMiniEnsurePNGData(raw);
+                    if (png.length == 0) {
+                        halo_native_log("halo_ai_popup_ask_image: image is not decodable, skip");
+                        return;
+                    }
+                    GMiniDispatch(prompt, png);
+                } @catch (NSException *ex) {
+                    halo_native_log([[NSString stringWithFormat:@"halo_ai_popup_ask_image exception: %@", ex.reason] UTF8String] ?: "halo_ai_popup_ask_image exception");
+                }
+            });
+        }
+    } @catch (NSException *ex) {
+        halo_native_log([[NSString stringWithFormat:@"halo_ai_popup_ask_image exception: %@", ex.reason] UTF8String] ?: "halo_ai_popup_ask_image exception");
     }
 }
 
 bool halo_apple_translate_show_avoiding(const char *text_utf8, double x, double min_y, double max_y) {
     if (!text_utf8 || text_utf8[0] == '\0') return false;
-    NSString *text = [NSString stringWithUTF8String:text_utf8];
-    __block BOOL ok = NO;
-    dispatch_block_t work = ^{
-        ok = [[HaloAppleTranslateController shared] showText:text anchorX:(CGFloat)x avoidMinY:(CGFloat)min_y avoidMaxY:(CGFloat)max_y];
-        if (!ok) {
-            NSString *fallback = [NSString stringWithFormat:@"请把下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成地道英文；直接输出译文）：\n\n%@", text];
-            GMiniDispatch(fallback, nil);
+    @try {
+        NSString *text = [NSString stringWithUTF8String:text_utf8];
+        if (text.length == 0) return false; // 非法 UTF-8 时 text 为 nil，不能把 (null) 当原文投递
+        __block BOOL ok = NO;
+        dispatch_block_t work = ^{
+            // 异步执行时外层 @try 已失效，块内也要兜住私有 TranslationUIServices 的异常
+            @try {
+                ok = [[HaloAppleTranslateController shared] showText:text anchorX:(CGFloat)x avoidMinY:(CGFloat)min_y avoidMaxY:(CGFloat)max_y];
+            } @catch (NSException *ex) {
+                halo_native_log([[NSString stringWithFormat:@"apple_translate exception: %@", ex.reason] UTF8String] ?: "apple_translate exception");
+                ok = NO;
+            }
+            if (!ok) {
+                NSString *fallback = [NSString stringWithFormat:@"请把下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成地道英文；直接输出译文）：\n\n%@", text];
+                GMiniDispatch(fallback, nil);
+            }
+        };
+        if ([NSThread isMainThread]) {
+            work();
+            return ok ? true : false;
         }
-    };
-    if ([NSThread isMainThread]) {
-        work();
-        return ok ? true : false;
+        dispatch_async(dispatch_get_main_queue(), work);
+        return true;
+    } @catch (NSException *ex) {
+        halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_show_avoiding exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_show_avoiding exception");
+        return false;
     }
-    dispatch_async(dispatch_get_main_queue(), work);
-    return true;
 }
 
 bool halo_apple_translate_show(const char *text_utf8, double x, double y) {
@@ -724,25 +825,37 @@ bool halo_apple_translate_show(const char *text_utf8, double x, double y) {
 
 bool halo_apple_translate_at_cursor(const char *text_utf8) {
     if (!text_utf8 || text_utf8[0] == '\0') return false;
-    NSString *text = [NSString stringWithUTF8String:text_utf8];
-    dispatch_block_t work = ^{
-        NSPoint mouse = [NSEvent mouseLocation];
-        halo_apple_translate_show(text.UTF8String, mouse.x, mouse.y);
-    };
-    if ([NSThread isMainThread]) {
-        work();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), work);
+    @try {
+        NSString *text = [NSString stringWithUTF8String:text_utf8];
+        if (text.length == 0) return false; // 非法 UTF-8 时 text 为 nil，UTF8String 会是 NULL
+        dispatch_block_t work = ^{
+            NSPoint mouse = [NSEvent mouseLocation];
+            halo_apple_translate_show(text.UTF8String, mouse.x, mouse.y);
+        };
+        if ([NSThread isMainThread]) {
+            work();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
+        }
+        return true;
+    } @catch (NSException *ex) {
+        halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_at_cursor exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_at_cursor exception");
+        return false;
     }
-    return true;
 }
 
 void halo_apple_translate_close(void) {
     dispatch_block_t work = ^{
-        [[HaloAppleTranslateController shared] close];
+        @try {
+            [[HaloAppleTranslateController shared] close];
+        } @catch (NSException *ex) {
+            halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_close exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_close exception");
+        }
     };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @try {
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    } @catch (__unused NSException *ex) {}
 }
 
 void halo_ai_popup_close(void) {

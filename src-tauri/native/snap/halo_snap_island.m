@@ -33,6 +33,26 @@ static const CGFloat kFallbackNotchWidth = 180.0; // 无刘海外接屏时的顶
 static const CGFloat kDismissBelowTop    = 140.0;
 static const NSInteger kZoneCount        = 12;
 
+/// 给 AX 元素设消息超时：目标 App 卡死时 AX 调用默认可阻塞数秒，会拖住主线程事件流
+static void HaloAXSetMessagingTimeout(AXUIElementRef element) {
+    if (element != NULL) {
+        AXUIElementSetMessagingTimeout(element, 0.5f);
+    }
+}
+
+/// 屏幕稳定标识：NSScreen 实例在显示器重配置后可能被重建，不能用指针判同一块屏
+static NSNumber *HaloScreenNumber(NSScreen *screen) {
+    id number = screen.deviceDescription[@"NSScreenNumber"];
+    return [number isKindOfClass:[NSNumber class]] ? number : nil;
+}
+
+static BOOL HaloIsSameScreen(NSScreen *a, NSScreen *b) {
+    if (a == b) return YES;
+    NSNumber *na = HaloScreenNumber(a);
+    NSNumber *nb = HaloScreenNumber(b);
+    return na != nil && nb != nil && [na isEqualToNumber:nb];
+}
+
 // ── 分屏岛内容视图（自绘 5 张迷你布局卡片 + 12 个独立高亮分块） ──────────────────
 
 @interface HaloSnapIslandView : NSView
@@ -250,6 +270,7 @@ static const NSInteger kZoneCount        = 12;
     NSPanel *_previewPanel;
     BOOL _previewVisible;
     NSInteger _activeZoneIndex;
+    NSTimer *_suppressionWatchdog;
 }
 
 + (instancetype)shared {
@@ -406,6 +427,8 @@ static const NSInteger kZoneCount        = 12;
 }
 
 - (void)resetDragStateAndHide {
+    [_suppressionWatchdog invalidate];
+    _suppressionWatchdog = nil;
     if (_confirmedWindowDrag) {
         halo_notch_shelf_set_suppressed(false);
         halo_selection_bar_set_suppressed(false);
@@ -422,6 +445,7 @@ static const NSInteger kZoneCount        = 12;
 
 - (BOOL)readWindow:(AXUIElementRef)win position:(CGPoint *)outPos {
     if (!win || !outPos) return NO;
+    HaloAXSetMessagingTimeout(win);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &val) != kAXErrorSuccess || !val) {
         return NO;
@@ -433,6 +457,7 @@ static const NSInteger kZoneCount        = 12;
 
 - (BOOL)readWindow:(AXUIElementRef)win size:(CGSize *)outSize {
     if (!win || !outSize) return NO;
+    HaloAXSetMessagingTimeout(win);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(win, kAXSizeAttribute, &val) != kAXErrorSuccess || !val) {
         return NO;
@@ -526,6 +551,7 @@ static const NSInteger kZoneCount        = 12;
 - (AXUIElementRef)findAXWindowForPID:(pid_t)pid matchingRect:(CGRect)targetRect {
     AXUIElementRef appEl = AXUIElementCreateApplication(pid);
     if (!appEl) return NULL;
+    HaloAXSetMessagingTimeout(appEl);
     CFTypeRef val = NULL;
     AXUIElementRef best = NULL;
     CGFloat bestScore = 1e9;
@@ -554,6 +580,8 @@ static const NSInteger kZoneCount        = 12;
 }
 
 - (BOOL)isWindowMovableAndResizable:(AXUIElementRef)win {
+    if (!win) return NO;
+    HaloAXSetMessagingTimeout(win);
     Boolean posSettable = false;
     Boolean sizeSettable = false;
     if (AXUIElementIsAttributeSettable(win, kAXPositionAttribute, &posSettable) != kAXErrorSuccess || !posSettable) {
@@ -605,6 +633,7 @@ static const NSInteger kZoneCount        = 12;
 
     AXUIElementRef appRef = AXUIElementCreateApplication(front.processIdentifier);
     if (!appRef) return;
+    HaloAXSetMessagingTimeout(appRef);
 
     CFTypeRef winVal = NULL;
     AXError err = AXUIElementCopyAttributeValue(appRef, kAXFocusedWindowAttribute, &winVal);
@@ -654,6 +683,20 @@ static const NSInteger kZoneCount        = 12;
         _confirmedWindowDrag = YES;
         halo_notch_shelf_set_suppressed(true);
         halo_selection_bar_set_suppressed(true);
+        // 看门狗兜底：全局监听漏掉 mouseUp（或拖拽被系统取消）时，
+        // 只要左键已松开就复位，避免刘海/选词条被永久抑制
+        [_suppressionWatchdog invalidate];
+        __weak HaloSnapController *weakSelf = self;
+        _suppressionWatchdog = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            HaloSnapController *strong = weakSelf;
+            if (!strong || !strong->_confirmedWindowDrag) {
+                [timer invalidate];
+                return;
+            }
+            if (([NSEvent pressedMouseButtons] & 1) == 0) {
+                [strong resetDragStateAndHide];
+            }
+        }];
 
         // 拖离分屏自动还原原尺寸：把之前分屏前记下的宽高还原回来，并按光标在标题栏的相对比例重锚横坐标，手感跟手不跳窗
         if (_draggedWinID != 0 && _hasOrigWinSize) {
@@ -723,10 +766,12 @@ static const NSInteger kZoneCount        = 12;
     }
 
     // 如果换了显示器，或把窗口向下拉离顶部分屏岛，收起取消
-    if (screen != _activeScreen || distFromTop > kDismissBelowTop) {
+    // 用 NSScreenNumber 判同一块屏（实例指针在显示器重配置后会变），并刷新为最新实例
+    if (!HaloIsSameScreen(screen, _activeScreen) || distFromTop > kDismissBelowTop) {
         [self hideOverlays];
         return;
     }
+    _activeScreen = screen;
 
     // 命中检测分屏岛内的 12 个区域
     NSRect islandFrame = _islandPanel.frame;
@@ -833,6 +878,8 @@ static const NSInteger kZoneCount        = 12;
 }
 
 - (void)applyRawCocoaRect:(NSRect)cocoaRect toAXWindow:(AXUIElementRef)win primaryScreenHeight:(CGFloat)primaryH visBounds:(NSRect)vis {
+    if (!win) return;
+    HaloAXSetMessagingTimeout(win);
     CGPoint axPos = CGPointMake(cocoaRect.origin.x, primaryH - NSMaxY(cocoaRect));
     CGSize  axSize = CGSizeMake(cocoaRect.size.width, cocoaRect.size.height);
 
