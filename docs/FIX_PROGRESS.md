@@ -9,11 +9,11 @@
 | 1 | URL Scheme 鉴权与路径注入安全漏洞 | ✅ 完成 |
 | 2 | 钥匙串、模块安全与 PrefPane 验签 | ✅ 完成 |
 | 3 | 剪贴板链路、富文本与面板交互 Bug | ✅ 完成 |
-| 4 | iCloud、收藏保护与存储一致性 | 🟡 大部分完成（剩余见下） |
-| 5 | 状态栏、语音指令、热键与窗口核心 Bug | ⏳ 待做 |
-| 6 | 原生 ObjC/Swift 崩溃与并发死锁 | ⏳ 待做 |
-| 7 | 构建脚本、配置默认值与僵尸入口 | ⏳ 待做 |
-| 8 | `cargo check/test`、`tsc` 验证 | ⏳ 待做 |
+| 4 | iCloud、收藏保护与存储一致性 | ✅ 完成 |
+| 5 | 状态栏、语音指令、热键与窗口核心 Bug | ✅ 完成 |
+| 6 | 原生 ObjC/Swift 崩溃与并发死锁 | ✅ 完成（静态修复，未编译验证） |
+| 7 | 构建脚本、配置默认值与僵尸入口 | ✅ 完成 |
+| 8 | `cargo check/test`、`tsc` 验证 | 🟡 前端全过；Rust Linux 受 macOS 专属 crate 门控所限，见下 |
 
 ## 已完成要点
 
@@ -44,12 +44,12 @@
 - `sync/crypto.rs` OsRng；`sync/manager.rs` 密文头 `HALO1||salt||nonce||ct`，Argon2 放 `spawn_blocking`。
 - `commands/backup.rs` + `src/lib/ipc.ts` 参数结构修正、恢复图标、恢复后应用配置。
 - `core/icloud.rs`（已做）：文件名/hash 校验；孤儿清理遇 `.icloud` 占位中止；重建时未成功的散件不记 seen；导出视图跳过敏感/加密条目；收件箱敏感文本不上剪贴板/通知；收件箱文件存到持久路径 `data/files/inbox_*`。
-- `core/icloud.rs`（**未做，步骤 4 剩余**）：`set_enabled` 幂等 + `WATCHER_LOCK`，boot 线程内重检 `ENABLED`；散件写入/删除用 `VAULT_IO_LOCK` 串行化并跳过 `sensitivity::is_encrypted` 条目；`halo_icloud_on_fs_event` 线程 spawn 失败时复位 `FSEVENT_RUNNING`；`atomic_write` 用唯一临时名并在失败时删除；`pull_vault_changes_in_dir` 的远端配置 UI 更新放到 `run_on_main_thread`；`sync/manager.rs` 补跨设备解密单测。
+- `core/icloud.rs`（步骤 4 剩余，已完成）：`set_enabled`/`stop` 加 `WATCHER_LOCK` 且状态未变幂等返回，iCloud 不可用/建目录失败时复位 `ENABLED` 以便重试，boot/shortcuts 线程内重检 `ENABLED`；散件写入/删除/过期清理用 `VAULT_IO_LOCK` 串行化，`write_piece_to_vault` 跳过 `sensitivity::is_encrypted` 条目；`halo_icloud_on_fs_event` spawn 失败及关闭时复位 `FSEVENT_RUNNING`；`atomic_write` 唯一临时名（pid+序号+纳秒）且失败删临时文件；`pull_vault_changes_in_dir` 远端配置 UI 更新走 `run_on_main_thread`；`sync/manager.rs` 抽 `encrypt/decrypt_snapshot_bytes` 纯函数并补跨设备解密 + 旧版盐头回退单测。
 - `halo_icloud_watch.m`：`IgnoreSelf`。
 
 ## 剩余工作（按顺序）
 
-### 步骤 5
+### 步骤 5（已完成，16 项全部落地）
 1. `statusbar/macos/network.rs` `set_power`：对 `NSError` 先取 `localizedDescription` 再转字符串；超时杀掉 `networksetup` 子进程。
 2. `statusbar/cf.rs`：`CFDictionaryCreate` 使用 `kCFTypeDictionaryKey/ValueCallBacks`。
 3. `statusbar/macos/mod.rs::menu_bar_dark`：域名 `.GlobalPreferences`，`None` 时返回 `Some(false)`，修 key 泄漏。
@@ -67,7 +67,7 @@
 15. `services/notify_native.rs`：autorelease pool。
 16. `config/mod.rs`：新装时持久化迁移标记。
 
-### 步骤 6（ObjC）
+### 步骤 6（ObjC，已完成，静态修复未编译验证，需 Mac 构建确认）
 - `halo_ai_popup.m`：`axApp` 判空；分发串行队列；非 PNG 转 PNG；发送按键前确认前台 App；`popoverDidClose:` 参数；`@try/@catch`；nil UTF-8。
 - `halo_screenshot.m`：sRGB 颜色取值；`NSTask` 管道死锁；SCK 回调代际检查；`@available(macOS 14)`；滚动截图取消；bitmap 判空；马赛克内存；AirDrop 竞态；UTF-16 截断；`en_US_POSIX`。
 - `halo_selection_bar.m`：AX 超时；鼠标抬起复位；盲复制前确认 PID + 黑名单；`setSuppressed:` 引用计数；`HaloDispatchToAI` 前台确认。
@@ -75,8 +75,22 @@
 - `halo_snap_island.m`：AX 超时；屏幕比较用 `NSScreenNumber`；抑制恢复。
 - `halo_glass_shim.m`、`halo_vision_ocr.m`、`PowerUIPrivateAPI.m`/`halo_powerui_shim.m`：异常保护、参数校验、充电上限守卫。
 
-### 步骤 7
+### 步骤 7（已完成；prefpane 签名 --timestamp 仅 Developer ID 身份时加，ad-hoc/本地证书跳过）
 `settings/mod.rs` `sound_enabled` 默认 true；`logging.rs` `halo_lib=debug`；`storage/db.rs` 先设 `busy_timeout`；`alert.rs` `NSUInteger`；`rust-version` 对齐；`entitlements.plist` 定位权限；`prefpane/build.sh` 加 `--options runtime --timestamp`；`capabilities/default.json` 删除 `ring`/`imehud`；`scripts/install-local.sh` 默认 `/Applications`；`scripts/import_icopy.py` LZFSE 缓冲区增长；README 截图热键 `⌃⌘A`；CI 加 fmt/clippy `-D warnings`。
 
 ### 步骤 8
 Ubuntu 下 `sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev`，然后运行 `cargo check --all-targets` 与 `cargo test`（`--manifest-path src-tauri/Cargo.toml`），前端 `npm ci && npx tsc --noEmit`。
+
+## 步骤 8 验证结果（2026-12-28，Linux）
+
+- 前端：`npm ci` ✅、`npx tsc --noEmit` ✅、`npm test` ✅（8 文件 132 测试）、`npm run build` ✅。
+- Rust：装 rustup + GTK/WebKit 开发库后 `cargo check --all-targets`：发现并修复 3 个真编译错误
+  （`is_local_deletable_image` 未导入、`UndoStack::clear` 不存在，步骤 1-3 遗留，Mac 上同样会挂）；
+  剩余 39 个错误全部是 macOS 专属 crate（core-text/core-graphics/core-foundation/objc2，
+  Cargo.toml 中已正确限定 macos target）被未做 cfg 门控的代码引用（glyph 绘制、panel、visual 等），
+  Linux 上无法消除，**不代表 Mac 构建失败**。`cargo test` 因同一原因无法在 Linux 运行，
+  新增的跨设备解密单测需在 Mac/CI 上跑。
+- `cargo fmt` 全量格式化 79 文件（既有漂移 260 处），`cargo fmt --check` ✅。
+- ObjC/Swift（步骤 6 及此前）：Linux 无 AppKit，全部未编译验证，需在 Mac 上构建 + 真机目测
+  （重点：截图 @available 守卫、马赛克块大小、AI 分发前台确认、AX 超时、充电恢复报错文案）。
+- CI 新增 fmt --check 与 clippy -D warnings：Mac CI 首次运行可能暴露既有 clippy 警告，需跟进。
