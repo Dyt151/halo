@@ -273,11 +273,18 @@ pub fn set_enabled(enabled: bool) {
     std::thread::Builder::new()
         .name("halo-icloud-boot".into())
         .spawn(move || {
-            // boot 线程排队期间用户可能已关闭开关：重检后再启动 watcher 与全库扫描。
-            if !ENABLED.load(Ordering::SeqCst) {
-                return;
+            // boot 线程排队期间用户可能已关闭开关：在 WATCHER_LOCK 下重检并启动，
+            // 防止并发 set_enabled(false)/stop() 先执行 stop_watcher 后再起一个泄漏的 FSEventStream。
+            {
+                let _guard = WATCHER_LOCK
+                    .get_or_init(|| Mutex::new(()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !ENABLED.load(Ordering::SeqCst) {
+                    return;
+                }
+                start_watcher(&root_boot);
             }
-            start_watcher(&root_boot);
             if let Some(state) = HOST_STATE.get() {
                 // 确保用户配置始终备份在 `vault/config.json`（重建本地索引时保留横排卡片/快捷键/状态栏等全部设置）。
                 let cfg_path = root_boot.join(FILE_VAULT_CONFIG);
@@ -409,20 +416,21 @@ pub fn sync_clip_meta(state: &AppState, id: i64) {
 
 /// 单条删除后在 iCloud 散件库落墓碑并移除对应散件文件。
 pub fn delete_clip_piece(hash: String) {
-    if !ENABLED.load(Ordering::SeqCst) || hash.is_empty() {
+    if !ENABLED.load(Ordering::SeqCst) || !is_safe_vault_hash(&hash) {
         return;
     }
     let Some(root) = icloud_root() else {
         return;
     };
     std::thread::spawn(move || {
+        let _io_guard = vault_io_guard();
         let deleted_at = now_ms();
         let tomb_path = root
             .join(SUBDIR_VAULT_TOMBSTONES)
             .join(format!("{hash}.del"));
         let _ = atomic_write(&tomb_path, deleted_at.to_string().as_bytes());
         record_seen_file(&tomb_path);
-        remove_piece_files_for_hash(&root, &hash);
+        remove_piece_files_for_hash_unlocked(&root, &hash);
     });
     schedule_iphone_export();
 }
@@ -436,17 +444,18 @@ pub fn clear_vault_with_hashes(hashes: Vec<String>) {
         return;
     };
     std::thread::spawn(move || {
+        let _io_guard = vault_io_guard();
         let deleted_at = now_ms();
         let tomb_dir = root.join(SUBDIR_VAULT_TOMBSTONES);
         let _ = fs::create_dir_all(&tomb_dir);
         for hash in hashes {
-            if hash.is_empty() {
+            if !is_safe_vault_hash(&hash) {
                 continue;
             }
             let tomb_path = tomb_dir.join(format!("{hash}.del"));
             let _ = atomic_write(&tomb_path, deleted_at.to_string().as_bytes());
             record_seen_file(&tomb_path);
-            remove_piece_files_for_hash(&root, &hash);
+            remove_piece_files_for_hash_unlocked(&root, &hash);
         }
         prune_orphan_vault_files(&root, true);
     });
@@ -912,8 +921,7 @@ fn write_meta_to_vault(root: &Path, meta: &VaultMeta) -> std::io::Result<()> {
     Ok(())
 }
 
-fn remove_piece_files_for_hash(root: &Path, hash: &str) {
-    let _io_guard = vault_io_guard();
+fn remove_piece_files_for_hash_unlocked(root: &Path, hash: &str) {
     let items_dir = root.join(SUBDIR_VAULT_ITEMS);
     let target_name = format!("{hash}.json");
     if let Ok(months) = fs::read_dir(&items_dir) {
@@ -1657,6 +1665,10 @@ pub fn rebuild_index_from_dir(state: &AppState, root: &Path) -> RebuildReport {
 // ── 3. iPhone 友好视图导出（最近文本.json + 收藏夹.md + 最近图片/） ─────────
 
 fn extract_export_text(item: &ClipItem) -> Option<String> {
+    // `最近文本.json` / `收藏夹.md` 是明文视图：敏感条目与本机加密密文都不导出。
+    if item.sensitive || crate::core::sensitivity::is_encrypted(&item.content) {
+        return None;
+    }
     let text = match &item.content {
         ClipContent::Text(s) => s.clone(),
         ClipContent::Html(h) => ClipContent::Html(h.clone()).search_text(),

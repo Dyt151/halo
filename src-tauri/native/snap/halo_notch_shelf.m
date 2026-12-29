@@ -1214,7 +1214,7 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 
 @implementation HaloNotchShelfController {
     BOOL _enabled;
-    BOOL _suppressed;
+    NSInteger _suppressCount;
     BOOL _shelfOpen;
     BOOL _openedByDrag;
     BOOL _draggingOut;
@@ -1277,11 +1277,11 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 - (void)onScreenChanged:(NSNotification *)note {
     if (!_enabled) return;
     [self repositionHotspot];
-    _hotspotPanel.ignoresMouseEvents = _suppressed;
+    _hotspotPanel.ignoresMouseEvents = (_suppressCount > 0);
     if (_shelfOpen) [self closeShelfAnimated:NO];
 }
 
-/// 按 _enabled/_suppressed 两标志统一推导热区面板状态，避免「抑制中启用、解除抑制后
+/// 按 _enabled/_suppressCount 两标志统一推导热区面板状态，避免「抑制中启用、解除抑制后
 /// 面板从未 orderFront」之类的状态不一致；重复调用幂等。
 - (void)applyEnabledSuppressedState {
     if (!_enabled) {
@@ -1290,7 +1290,7 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     }
     [self ensurePanels];
     [self repositionHotspot];
-    _hotspotPanel.ignoresMouseEvents = _suppressed;
+    _hotspotPanel.ignoresMouseEvents = (_suppressCount > 0);
     [_hotspotPanel orderFrontRegardless];
 }
 
@@ -1307,14 +1307,18 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 }
 
 - (void)setSuppressed:(BOOL)suppressed {
-    _suppressed = suppressed;
-    if (suppressed && _shelfOpen) [self closeShelfAnimated:NO];
+    if (suppressed) {
+        _suppressCount++;
+    } else if (_suppressCount > 0) {
+        _suppressCount--;
+    }
+    if (_suppressCount > 0 && _shelfOpen) [self closeShelfAnimated:NO];
     [self applyEnabledSuppressedState];
 }
 
 - (void)stop {
     _enabled = NO;
-    _suppressed = NO;
+    _suppressCount = 0;
     _hotspotPanel.ignoresMouseEvents = NO;
     [self stopCleanupTimer];
     [self removeDismissMonitors];
@@ -1446,7 +1450,7 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 }
 
 - (void)openShelfByDrag:(BOOL)byDrag {
-    if (!_enabled || _suppressed) return;
+    if (!_enabled || _suppressCount > 0) return;
     [self ensurePanels];
     [_dragCloseTimer invalidate];
     _dragCloseTimer = nil;

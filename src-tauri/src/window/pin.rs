@@ -291,8 +291,9 @@ pub fn resize_pin_window(window: &WebviewWindow, width: f64, height: f64) -> Res
         })
         .unwrap_or((1600.0, 1000.0));
 
-    let mut target_w = width.max(100.0);
-    let mut target_h = height.max(70.0);
+    let up = (100.0 / width).max(70.0 / height).max(1.0);
+    let mut target_w = width * up;
+    let mut target_h = height * up;
     let down = (max_w / target_w).min(max_h / target_h).min(1.0);
     target_w = (target_w * down).round();
     target_h = (target_h * down).round();

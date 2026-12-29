@@ -73,10 +73,10 @@ echo "==> 安装到 $DEST_APP"
 rm -rf "$DEST_APP"
 ditto "$SRC_APP" "$DEST_APP"
 
-sign_args=(--force --sign "$IDENTITY")
+sign_args=(--force --options runtime --sign "$IDENTITY")
 case "$IDENTITY" in
     "Developer ID Application:"*)
-        sign_args+=(--options runtime --timestamp)
+        sign_args+=(--timestamp)
         ;;
 esac
 

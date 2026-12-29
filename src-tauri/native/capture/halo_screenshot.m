@@ -196,7 +196,8 @@ static NSRect HaloNormRect(NSPoint a, NSPoint b) {
     NSColor *raw = [_bgBitmapRep colorAtX:px y:py];
     if (!raw) return NO;
     // 灰度等非 RGB 色空间直接读 redComponent 会抛异常，统一先转 sRGB 再取值
-    NSColor *srgb = [raw colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: [NSColor blackColor];
+    NSColor *srgb = [raw colorUsingColorSpace:[NSColorSpace sRGBColorSpace]]
+        ?: [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:1.0];
     int r = MIN(MAX((int)llround(srgb.redComponent * 255.0), 0), 255);
     int g = MIN(MAX((int)llround(srgb.greenComponent * 255.0), 0), 255);
     int b = MIN(MAX((int)llround(srgb.blueComponent * 255.0), 0), 255);
@@ -256,11 +257,9 @@ static NSRect HaloNormRect(NSPoint a, NSPoint b) {
     if (_mosaicCache || !self.bgImage) return _mosaicCache;
     NSSize viewSz = self.bounds.size;
     if (viewSz.width < 2 || viewSz.height < 2) return nil;
-    CGFloat scale = MAX(1.0, self.backingScale);
 
-    // 直接按像素建图：旧写法先把全屏图 TIFF 编解码一遍只为判空（结果根本没用），
-    // 且 lockFocus 按 point 建图，Retina 下马赛克只有 1x 分辨率。
-    // 缩到约 1/11 再最近邻放大回原尺寸 = 干净锐利的真像素马赛克，块大小约 11pt。
+    // 缩到约 1/11 生成像素块缓存（仅几十 KB）；绘制时用 NSImageInterpolationNone 放大回全屏，
+    // 既得到清晰锐利的真像素马赛克（块大小约 11pt），又避免为整屏分配 5K Retina 缓冲。
     NSInteger tinyPxW = MAX(16, (NSInteger)llround(viewSz.width / 11.0));
     NSInteger tinyPxH = MAX(16, (NSInteger)llround(viewSz.height / 11.0));
     NSSize tinySz = NSMakeSize(viewSz.width / 11.0, viewSz.height / 11.0);
@@ -294,39 +293,7 @@ static NSRect HaloNormRect(NSPoint a, NSPoint b) {
                     fraction:1.0];
     [NSGraphicsContext restoreGraphicsState];
 
-    NSInteger pxW = MAX(2, (NSInteger)llround(viewSz.width * scale));
-    NSInteger pxH = MAX(2, (NSInteger)llround(viewSz.height * scale));
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-        initWithBitmapDataPlanes:NULL
-                      pixelsWide:pxW
-                      pixelsHigh:pxH
-                   bitsPerSample:8
-                 samplesPerPixel:4
-                        hasAlpha:YES
-                        isPlanar:NO
-                  colorSpaceName:NSCalibratedRGBColorSpace
-                     bytesPerRow:0
-                    bitsPerPixel:0];
-    if (!rep) return nil; // 建图失败宁可不画，也不能回退原图把要遮的内容露出来
-    rep.size = viewSz;
-
-    [NSGraphicsContext saveGraphicsState];
-    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-    if (!ctx) {
-        [NSGraphicsContext restoreGraphicsState];
-        return nil;
-    }
-    [NSGraphicsContext setCurrentContext:ctx];
-    ctx.imageInterpolation = NSImageInterpolationNone;
-    [tiny drawInRect:NSMakeRect(0, 0, viewSz.width, viewSz.height)
-            fromRect:NSZeroRect
-           operation:NSCompositingOperationCopy
-            fraction:1.0];
-    [NSGraphicsContext restoreGraphicsState];
-
-    NSImage *pixelated = [[NSImage alloc] initWithSize:viewSz];
-    [pixelated addRepresentation:rep];
-    _mosaicCache = pixelated;
+    _mosaicCache = tiny;
     return _mosaicCache;
 }
 
@@ -931,6 +898,7 @@ static NSRect HaloNormRect(NSPoint a, NSPoint b) {
         if (outline && cg) {
             CGContextAddPath(cg, outline);
             CGContextClip(cg);
+            [NSGraphicsContext currentContext].imageInterpolation = NSImageInterpolationNone;
             [mos drawInRect:self.bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
         }
         if (outline) CGPathRelease(outline);
@@ -1015,7 +983,8 @@ static NSRect HaloNormRect(NSPoint a, NSPoint b) {
         [ring stroke];
 
         // 调色盘含灰度色（白/黑），转 sRGB 失败时也不能拿原色读 redComponent
-        NSColor *srgb = [ann.color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: [NSColor blackColor];
+        NSColor *srgb = [ann.color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]]
+            ?: [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:1.0];
         CGFloat lum = srgb.redComponent * 0.299 + srgb.greenComponent * 0.587 + srgb.blueComponent * 0.114;
         NSColor *txtColor = (lum > 0.76) ? [NSColor colorWithWhite:0.1 alpha:1.0] : [NSColor whiteColor];
         NSString *numStr = [NSString stringWithFormat:@"%ld", (long)MAX(1, ann.stepNumber)];
@@ -1826,80 +1795,78 @@ static NSInteger HaloFindScrollShift(const uint8_t *prevRGBA, const uint8_t *cur
 
 - (void)captureTick {
     if (!_running || _capturing || !_filter || !_cfg) return;
-    if (@available(macOS 14, *)) {
-    } else {
-        return; // 低版本在 startOnScreen 已回退，这里仅作守卫
-    }
-    _capturing = YES;
-    NSUInteger gen = _gen;
-    [SCScreenshotManager captureImageWithFilter:_filter
-                                  configuration:_cfg
-                              completionHandler:^(CGImageRef _Nullable cgImg, NSError * _Nullable err) {
-        if (!cgImg || err) {
+    if (@available(macOS 14.0, *)) {
+        _capturing = YES;
+        NSUInteger gen = _gen;
+        [SCScreenshotManager captureImageWithFilter:_filter
+                                      configuration:_cfg
+                                  completionHandler:^(CGImageRef _Nullable cgImg, NSError * _Nullable err) {
+            if (!cgImg || err) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->_gen == gen) self->_capturing = NO;
+                });
+                return;
+            }
+            size_t w = 0, h = 0;
+            NSMutableData *rgba = HaloCGImageToRGBA(cgImg, &w, &h);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (self->_gen == gen) self->_capturing = NO;
-            });
-            return;
-        }
-        size_t w = 0, h = 0;
-        NSMutableData *rgba = HaloCGImageToRGBA(cgImg, &w, &h);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_gen != gen) return; // 旧会话回调不许动新会话状态
-            self->_capturing = NO;
-            if (!self->_running || !rgba || w < 16 || h < 16) return;
+                if (self->_gen != gen) return; // 旧会话回调不许动新会话状态
+                self->_capturing = NO;
+                if (!self->_running || !rgba || w < 16 || h < 16) return;
 
-            if (!self->_stitchData) {
-                self->_w = w;
-                self->_h = h;
-                self->_stitchH = h;
-                self->_stitchData = [rgba mutableCopy];
+                if (!self->_stitchData) {
+                    self->_w = w;
+                    self->_h = h;
+                    self->_stitchH = h;
+                    self->_stitchData = [rgba mutableCopy];
+                    self->_prevFrame = rgba;
+                    [self updateHudLabel:nil];
+                    return;
+                }
+                if (w != self->_w || h != self->_h) return;
+
+                size_t tplEnd = h;
+                NSInteger shift = HaloFindScrollShift(
+                    (const uint8_t *)self->_prevFrame.bytes,
+                    (const uint8_t *)rgba.bytes,
+                    w, h, &tplEnd
+                );
+                if (shift <= 0) {
+                    if (self->_autoScrolling) {
+                        self->_idleTicks++;
+                        if (self->_idleTicks >= 6) {
+                            [self setAutoScrolling:NO];
+                            [self updateHudLabel:@"已滚到底部"];
+                        }
+                    }
+                    return;
+                }
+
+                self->_idleTicks = 0;
+                size_t bpr = w * 4;
+                size_t maxStitchH = 16000;
+                if (self->_stitchH + (size_t)shift > maxStitchH) {
+                    [self setAutoScrolling:NO];
+                    [self updateHudLabel:@"已达最大长度"];
+                    return;
+                }
+
+                // 精确剪接：截断上一帧尾部 bottomPad，再从新帧匹配行之后接上
+                size_t tailTrim = (h > tplEnd) ? (h - tplEnd) : 0;
+                size_t keepH = (self->_stitchH > tailTrim) ? (self->_stitchH - tailTrim) : 0;
+                size_t appendStart = (tplEnd > (size_t)shift) ? (tplEnd - (size_t)shift) : 0;
+                if (appendStart >= h) return;
+                size_t appendRows = h - appendStart;
+
+                [self->_stitchData setLength:keepH * bpr];
+                const uint8_t *srcPtr = (const uint8_t *)rgba.bytes + appendStart * bpr;
+                [self->_stitchData appendBytes:srcPtr length:appendRows * bpr];
+                self->_stitchH = keepH + appendRows;
                 self->_prevFrame = rgba;
                 [self updateHudLabel:nil];
-                return;
-            }
-            if (w != self->_w || h != self->_h) return;
-
-            size_t tplEnd = h;
-            NSInteger shift = HaloFindScrollShift(
-                (const uint8_t *)self->_prevFrame.bytes,
-                (const uint8_t *)rgba.bytes,
-                w, h, &tplEnd
-            );
-            if (shift <= 0) {
-                if (self->_autoScrolling) {
-                    self->_idleTicks++;
-                    if (self->_idleTicks >= 6) {
-                        [self setAutoScrolling:NO];
-                        [self updateHudLabel:@"已滚到底部"];
-                    }
-                }
-                return;
-            }
-
-            self->_idleTicks = 0;
-            size_t bpr = w * 4;
-            size_t maxStitchH = 16000;
-            if (self->_stitchH + (size_t)shift > maxStitchH) {
-                [self setAutoScrolling:NO];
-                [self updateHudLabel:@"已达最大长度"];
-                return;
-            }
-
-            // 精确剪接：截断上一帧尾部 bottomPad，再从新帧匹配行之后接上
-            size_t tailTrim = (h > tplEnd) ? (h - tplEnd) : 0;
-            size_t keepH = (self->_stitchH > tailTrim) ? (self->_stitchH - tailTrim) : 0;
-            size_t appendStart = (tplEnd > (size_t)shift) ? (tplEnd - (size_t)shift) : 0;
-            if (appendStart >= h) return;
-            size_t appendRows = h - appendStart;
-
-            [self->_stitchData setLength:keepH * bpr];
-            const uint8_t *srcPtr = (const uint8_t *)rgba.bytes + appendStart * bpr;
-            [self->_stitchData appendBytes:srcPtr length:appendRows * bpr];
-            self->_stitchH = keepH + appendRows;
-            self->_prevFrame = rgba;
-            [self updateHudLabel:nil];
-        });
-    }];
+            });
+        }];
+    }
 }
 
 - (void)setAutoScrolling:(BOOL)enabled {
@@ -2235,76 +2202,77 @@ static NSInteger HaloFindScrollShift(const uint8_t *prevRGBA, const uint8_t *cur
     CGDirectDisplayID targetDisplay = [self displayIDForScreen:screen];
     NSArray<NSDictionary *> *winInfos = [self visibleWindowInfosOnScreen:screen];
 
-    // 看门狗：若 ScreenCaptureKit 偶发无回调超过 2.2s，自动降级 screencapture 绝不卡死 _active
-    [_captureWatchdog invalidate];
-    __weak HaloScreenshotController *weakSelf = self;
-    _captureWatchdog = [NSTimer scheduledTimerWithTimeInterval:2.2 repeats:NO block:^(NSTimer * _Nonnull timer) {
-        (void)timer;
-        HaloScreenshotController *strong = weakSelf;
-        if (!strong || !strong->_active || strong->_captureGen != gen || strong->_win != nil) return;
-        halo_native_log("ScreenCaptureKit timed out (2.2s), falling back to screencapture");
-        [strong fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
-    }];
+    // 优先使用 macOS 14+ ScreenCaptureKit 内存直截（~30ms 无临时文件），低版本或失败自动降级 screencapture
+    if (@available(macOS 14.0, *)) {
+        // 看门狗：仅在 macOS 14+ SCK 路径启动，偶发无回调超过 2.2s 自动降级 screencapture
+        [_captureWatchdog invalidate];
+        __weak HaloScreenshotController *weakSelf = self;
+        _captureWatchdog = [NSTimer scheduledTimerWithTimeInterval:2.2 repeats:NO block:^(NSTimer * _Nonnull timer) {
+            (void)timer;
+            HaloScreenshotController *strong = weakSelf;
+            if (!strong || !strong->_active || strong->_captureGen != gen || strong->_win != nil) return;
+            halo_native_log("ScreenCaptureKit timed out (2.2s), falling back to screencapture");
+            [strong fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
+        }];
 
-    // 优先使用 macOS 14+ ScreenCaptureKit 内存直截（~30ms 无临时文件），失败自动降级 screencapture
-    if (@available(macOS 14, *)) {
-    } else {
-        [self fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
-        return;
-    }
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                               onScreenWindowsOnly:YES
-                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-        // 回主线程再判代际：旧会话回调不能再发起截图/降级污染新会话
-        dispatch_async(dispatch_get_main_queue(), ^{
-        if (!self->_active || self->_captureGen != gen || self->_win != nil) return;
-        if (error) {
-            NSString *em = [NSString stringWithFormat:@"SCShareableContent error: domain=%@ code=%ld desc=%@", error.domain, (long)error.code, error.localizedDescription];
-            halo_native_log(em.UTF8String);
-        }
-        SCDisplay *matched = nil;
-        if (content && !error) {
-            for (SCDisplay *d in content.displays) {
-                if (d.displayID == targetDisplay) { matched = d; break; }
-            }
-            if (!matched) matched = content.displays.firstObject;
-        }
-        if (matched) {
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:matched excludingWindows:@[]];
-            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            CGFloat scale = MAX(1.0, screen.backingScaleFactor);
-            cfg.width = (size_t)llround(screen.frame.size.width * scale);
-            cfg.height = (size_t)llround(screen.frame.size.height * scale);
-            cfg.showsCursor = NO;
-            [SCScreenshotManager captureImageWithFilter:filter
-                                          configuration:cfg
-                                      completionHandler:^(CGImageRef _Nullable cgImg, NSError * _Nullable capErr) {
-                NSImage *img = (cgImg && !capErr)
-                    ? [[NSImage alloc] initWithCGImage:cgImg size:screen.frame.size] : nil;
-                NSString *em = img ? nil
-                    : [NSString stringWithFormat:@"SCScreenshotManager error: %@", capErr.localizedDescription ?: @"nil image"];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!self->_active || self->_captureGen != gen || self->_win != nil) return;
-                    if (img) {
-                        [self presentOverlayWithImage:img onScreen:screen windowInfos:winInfos gen:gen];
-                    } else {
-                        halo_native_log(em.UTF8String);
-                        [self fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+            // 回主线程再判代际：旧会话回调不能再发起截图/降级污染新会话
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!self->_active || self->_captureGen != gen || self->_win != nil) return;
+                if (error) {
+                    NSString *em = [NSString stringWithFormat:@"SCShareableContent error: domain=%@ code=%ld desc=%@", error.domain, (long)error.code, error.localizedDescription];
+                    halo_native_log(em.UTF8String);
+                }
+                SCDisplay *matched = nil;
+                if (content && !error) {
+                    for (SCDisplay *d in content.displays) {
+                        if (d.displayID == targetDisplay) { matched = d; break; }
                     }
-                });
-            }];
-        } else {
-            [self fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
-        }
-        });
-    }];
+                    if (!matched) matched = content.displays.firstObject;
+                }
+                if (matched) {
+                    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:matched excludingWindows:@[]];
+                    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                    CGFloat scale = MAX(1.0, screen.backingScaleFactor);
+                    cfg.width = (size_t)llround(screen.frame.size.width * scale);
+                    cfg.height = (size_t)llround(screen.frame.size.height * scale);
+                    cfg.showsCursor = NO;
+                    [SCScreenshotManager captureImageWithFilter:filter
+                                                  configuration:cfg
+                                              completionHandler:^(CGImageRef _Nullable cgImg, NSError * _Nullable capErr) {
+                        NSImage *img = (cgImg && !capErr)
+                            ? [[NSImage alloc] initWithCGImage:cgImg size:screen.frame.size] : nil;
+                        NSString *em = img ? nil
+                            : [NSString stringWithFormat:@"SCScreenshotManager error: %@", capErr.localizedDescription ?: @"nil image"];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (!self->_active || self->_captureGen != gen || self->_win != nil) return;
+                            if (img) {
+                                [self presentOverlayWithImage:img onScreen:screen windowInfos:winInfos gen:gen];
+                            } else {
+                                halo_native_log(em.UTF8String);
+                                [self fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
+                            }
+                        });
+                    }];
+                } else {
+                    [self fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
+                }
+            });
+        }];
+    } else {
+        [_captureWatchdog invalidate];
+        _captureWatchdog = nil;
+        [self fallbackCaptureOnScreen:screen windowInfos:winInfos gen:gen];
+    }
 }
 
 - (void)fallbackCaptureOnScreen:(NSScreen *)screen windowInfos:(NSArray<NSDictionary *> *)winInfos gen:(NSUInteger)gen {
     if (!_active || _captureGen != gen || _win != nil) return;
+    NSUInteger idx = [[NSScreen screens] indexOfObject:screen];
+    NSString *displayArg = [NSString stringWithFormat:@"%lu", (unsigned long)((idx == NSNotFound ? 0 : idx) + 1)];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSUInteger idx = [[NSScreen screens] indexOfObject:screen];
-        NSString *displayArg = [NSString stringWithFormat:@"%lu", (unsigned long)((idx == NSNotFound ? 0 : idx) + 1)];
         NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"halo_shot_%@.png", [[NSUUID UUID] UUIDString]]];
 
         NSTask *task = [[NSTask alloc] init];

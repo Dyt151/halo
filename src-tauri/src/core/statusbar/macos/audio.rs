@@ -154,8 +154,8 @@ fn has_streams(id: AudioObjectID, scope: u32) -> bool {
     if status != 0 || size < 4 || size > 4096 {
         return false;
     }
-    // AudioBufferList 要求 4 字节对齐：用 u32 词组分配而不是 Vec<u8>。
-    let mut raw = vec![0u32; (size as usize).div_ceil(4)];
+    // AudioBufferList 含 void *mData，64 位下需 8 字节对齐：用 u64 词组分配。
+    let mut raw = vec![0u64; (size as usize).div_ceil(8)];
     let status = unsafe {
         AudioObjectGetPropertyData(
             id,
@@ -169,7 +169,8 @@ fn has_streams(id: AudioObjectID, scope: u32) -> bool {
     if status != 0 || size < 4 {
         return false;
     }
-    raw.first().copied().unwrap_or(0) > 0
+    let num_buffers = unsafe { *(raw.as_ptr() as *const u32) };
+    num_buffers > 0
 }
 
 fn device_name(id: AudioObjectID) -> String {

@@ -127,6 +127,9 @@ static BOOL HaloVerifyPrefPaneSignature(NSString *bundlePath) {
             halo_native_log("prefpane security: Team ID mismatch with Halo.app, refusing dynamic load");
             return NO;
         }
+    } else if ([paneTeam isKindOfClass:[NSString class]] && paneTeam.length > 0) {
+        halo_native_log("prefpane security: ad-hoc Halo.app refusing third-party Team ID prefpane");
+        return NO;
     }
     return YES;
 }
@@ -146,6 +149,7 @@ static void HaloClearPrefPaneState(void) {
 
 static NSString *PrefHealAXStr(AXUIElementRef el, CFStringRef attr) {
     if (!el) return @"";
+    AXUIElementSetMessagingTimeout(el, 0.25f);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) return @"";
     NSString *res = @"";
@@ -158,6 +162,7 @@ static NSString *PrefHealAXStr(AXUIElementRef el, CFStringRef attr) {
 
 static BOOL PrefHealAXRect(AXUIElementRef el, CGRect *outRect) {
     if (!el || !outRect) return NO;
+    AXUIElementSetMessagingTimeout(el, 0.25f);
     CFTypeRef pv = NULL, sv = NULL;
     CGPoint pt = CGPointZero;
     CGSize sz = CGSizeZero;
@@ -174,6 +179,7 @@ static BOOL PrefHealAXRect(AXUIElementRef el, CGRect *outRect) {
 
 static BOOL PrefHealFindRightScrollArea(AXUIElementRef el, CGRect winRect, int depth, CGRect *outBox, NSUInteger *outChildCount) {
     if (!el || depth > 8) return NO;
+    AXUIElementSetMessagingTimeout(el, 0.25f);
     NSString *role = PrefHealAXStr(el, kAXRoleAttribute);
     if ([role isEqualToString:@"AXOutline"]) return NO;
 

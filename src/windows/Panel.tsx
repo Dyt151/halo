@@ -344,6 +344,7 @@ export default function Panel() {
     pastePlain,
     remove,
     selected,
+    selectedId,
     setKeyword,
     toggleFavorite,
   ]);

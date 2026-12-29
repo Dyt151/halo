@@ -233,7 +233,9 @@ export default function ClipContextMenu({
           onPastePlain &&
           item("粘贴为纯文本", () => onPastePlain(state.clip), { shortcut: "⇧⏎" })}
         {item("复制", () => onCopy(state.clip), { shortcut: "⌘C" })}
-        {(state.clip.content.kind === "image" || state.clip.content.kind === "text") &&
+        {(state.clip.content.kind === "image" ||
+          state.clip.content.kind === "text" ||
+          state.clip.content.kind === "html") &&
           onPinToScreen &&
           item("贴到屏幕", () => onPinToScreen(state.clip))}
         {state.clip.content.kind === "image" &&

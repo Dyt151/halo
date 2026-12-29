@@ -144,7 +144,17 @@ function mergeLateArrivals(
   const seen = new Set(fetched.map((it) => it.id));
   const late = current.filter((it) => !seen.has(it.id) && it.created_at >= since);
   if (late.length === 0) return fetched;
-  return [...late, ...fetched].slice(0, 500);
+  // 保持「置顶在前、未置顶在后」的顺序，避免刷新竞态时把普通新条目插到置顶条目上方。
+  const latePinned = late.filter((it) => it.pinned);
+  const lateNormal = late.filter((it) => !it.pinned);
+  const firstUnpinned = fetched.findIndex((it) => !it.pinned);
+  const split = firstUnpinned === -1 ? fetched.length : firstUnpinned;
+  return [
+    ...latePinned,
+    ...fetched.slice(0, split),
+    ...lateNormal,
+    ...fetched.slice(split),
+  ].slice(0, 500);
 }
 
 /** 新条目入库后就地更新统计（字段语义与后端 `history_stats` 一致）。 */

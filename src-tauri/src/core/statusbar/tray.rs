@@ -276,6 +276,10 @@ fn run(app: AppHandle, config: ConfigService) {
                 needs_static_redraw = true;
                 let frame = read.frame(anim.as_ref().and_then(|a| a.phase(now)), flash);
                 push(&app, &mut last, frame, false);
+            } else if needs_static_redraw {
+                // 动画/字牌刚结束：立即补画一帧静态图标，避免在下次 2s 轮询前僵在末帧。
+                needs_static_redraw = false;
+                push(&app, &mut last, read.frame(None, None), true);
             }
         }
         let animating = anim.as_ref().is_some_and(|a| a.is_animating(now));

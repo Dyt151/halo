@@ -34,13 +34,20 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Check Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --check
+
       - name: Run Rust tests
         working-directory: src-tauri
         run: cargo test --all-targets
 
       - name: Run clippy
         working-directory: src-tauri
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Typecheck frontend
+        run: npx tsc --noEmit
 
       - name: Run frontend tests
         run: npm test

@@ -156,7 +156,10 @@ export default function ClipDetail({
             内容来自剪贴板，已按白名单过滤脚本与外部资源
           </span>
           <div className="ml-auto flex items-center gap-[8px]">
-            {(clip.content.kind === "image" || clip.content.kind === "text") && onPinToScreen && (
+            {(clip.content.kind === "image" ||
+              clip.content.kind === "text" ||
+              clip.content.kind === "html") &&
+              onPinToScreen && (
               <Btn size="sm" onClick={onPinToScreen}>
                 贴到屏幕
               </Btn>

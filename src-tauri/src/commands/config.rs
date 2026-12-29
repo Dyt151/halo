@@ -269,15 +269,15 @@ fn canonical(accelerator: &str) -> String {
             other => key = other.to_string(),
         }
     }
-    if key.is_empty() || mods.is_empty() {
-        // 无修饰键返回空串：否则 format 出 "+a"，validate 的 contains('+') 永远成立。
+    if key.is_empty() {
         return String::new();
     }
     mods.sort_unstable();
     mods.dedup();
-    // 只按 Shift 也算裸键（打字即触发），必须含 Control/Option/⌘ 之一。
+    // 无修饰键或仅 Shift 都算缺主修饰键（打字即触发）：返回不含 `+` 的裸键，
+    // 让 `validate_hotkey` 命中「必须带 Control / Option / ⌘ 修饰键」的明确提示。
     if !mods.iter().any(|m| matches!(*m, "control" | "alt" | "cmd")) {
-        return String::new();
+        return key;
     }
     format!("{}+{}", mods.join("+"), key)
 }

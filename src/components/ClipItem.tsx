@@ -92,7 +92,10 @@ function Preview({ clip, keyword }: { clip: ClipItemType; keyword: string }) {
   // 评审 F1：HTML 先用白名单消毒再进 innerHTML；不进 memo 的话每次父级
   // 重渲染（滚动/选中变化）都会重新解析一遍 DOM，500 张卡片下就是卡顿源。
   const safeHtml = useMemo(
-    () => (clip.content.kind === "html" ? sanitizeHtml(clip.content.value) : ""),
+    () =>
+      clip.content.kind === "html" && !clip.content.value.startsWith("halo-enc:v1:")
+        ? sanitizeHtml(clip.content.value)
+        : "",
     [clip],
   );
 

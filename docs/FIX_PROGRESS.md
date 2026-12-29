@@ -94,3 +94,8 @@ Ubuntu 下 `sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatan
 - ObjC/Swift（步骤 6 及此前）：Linux 无 AppKit，全部未编译验证，需在 Mac 上构建 + 真机目测
   （重点：截图 @available 守卫、马赛克块大小、AI 分发前台确认、AX 超时、充电恢复报错文案）。
 - CI 新增 fmt --check 与 clippy -D warnings：Mac CI 首次运行可能暴露既有 clippy 警告，需跟进。
+
+### 复审补修（本轮）
+- ObjC：`halo_screenshot.m` 灰度色兜底改用 `colorWithSRGBRed:0`、`@available(macOS 14.0, *)` 改为 `then` 分支并收口看门狗、马赛克直接缓存 `tiny` 缩略图省去 Retina 4× 内存、`fallbackCaptureOnScreen` 主线程取屏序号；`halo_ai_popup.m` 前台切走跳过贴图时中止发送、补全子元素 AX 超时与翻译 ABI `@autoreleasepool`；`halo_notch_shelf.m` 抑制改为引用计数 `_suppressCount`；`halo_prefpane_heal.m` 补 ad-hoc 拒载第三方 Team ID 与子元素 AX 超时。
+- Rust：`icloud.rs` 补回 `extract_export_text` 敏感/密文过滤、boot `start_watcher` 加 `WATCHER_LOCK`、删/清空统一收口到 `VAULT_IO_LOCK`；`audio.rs` 改 `u64` 8 字节对齐；`network.rs` `preferred_networks` 并发排空 stdout 防管道死锁；`tray.rs` 动画结束立即重画静态帧；`alert.rs:59` 修正 `runModal` 返回 `i64`；`notify_native.rs:91` 去多余 `unsafe`；`commands/config.rs` 恢复缺主修饰键提示可达；`window/pin.rs` 最小尺寸等比放大；`qa_tests/history.rs` 适配 `files_dir()` 隔离规则。
+- 前端与工程：`Panel.tsx` 补 `selectedId` 依赖；`ClipRow`/`ClipDetail`/`ClipContextMenu` 开放 HTML 贴屏与 `e.detail <= 1`；`ClipItem.tsx` 跳过加密 HTML 消毒；`useClipStore.ts` `mergeLateArrivals` 保持置顶在前；`import_icopy.py` LZFSE 设 64 MiB 上限并倍增重试；`install-local.sh`/`prefpane/build.sh` 恢复 `+x` 并统一 hardened runtime；`.github/workflows/ci.yml` 真正落地 `fmt --check`、`clippy -D warnings`、`tsc --noEmit`；删除误提交的 `src-tauri/gen/schemas/linux-schema.json`。

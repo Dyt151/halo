@@ -106,7 +106,8 @@ export default function ClipRow({
   const meta = [typeLabel(clip.content_type), imgDims, clip.source_app ?? "未知来源"]
     .filter(Boolean)
     .join(" · ");
-  const canPinToScreen = clip.content.kind === "image" || clip.content.kind === "text";
+  const canPinToScreen =
+    clip.content.kind === "image" || clip.content.kind === "text" || clip.content.kind === "html";
 
   return (
     <div
@@ -122,7 +123,7 @@ export default function ClipRow({
           return;
         }
         clearClickTimer();
-        if (e.detail === 1) {
+        if (e.detail <= 1) {
           clickTimer.current = window.setTimeout(() => {
             clickTimer.current = null;
             onCopy();

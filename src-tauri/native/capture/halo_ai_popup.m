@@ -25,6 +25,7 @@ static NSString *const kTransientType = @"org.nspasteboard.TransientType";
 
 static NSString *GMiniAXStr(AXUIElementRef el, CFStringRef attr) {
     if (!el) return @"";
+    AXUIElementSetMessagingTimeout(el, 0.5f);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) return @"";
     NSString *res = @"";
@@ -37,6 +38,7 @@ static NSString *GMiniAXStr(AXUIElementRef el, CFStringRef attr) {
 
 static BOOL GMiniAXBool(AXUIElementRef el, CFStringRef attr) {
     if (!el) return NO;
+    AXUIElementSetMessagingTimeout(el, 0.5f);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) return NO;
     BOOL res = NO;
@@ -51,6 +53,7 @@ static BOOL GMiniAXBool(AXUIElementRef el, CFStringRef attr) {
 
 static NSArray *GMiniAXChildren(AXUIElementRef el) {
     if (!el) return @[];
+    AXUIElementSetMessagingTimeout(el, 0.5f);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &val) != kAXErrorSuccess || !val) return @[];
     NSArray *res = @[];
@@ -383,12 +386,19 @@ static void GMiniDispatch(NSString *prompt, NSData *optionalPngData) {
                 GMiniPostKey(9 /* V */, kCGEventFlagMaskCommand);
                 didPasteImage = YES;
             });
-            if (didPasteImage) {
-                usleep(320000);
-                dispatch_sync(dispatch_get_main_queue(), ^{
-                    GMiniRestorePasteboard([NSPasteboard generalPasteboard], savedPb);
+            if (!didPasteImage) {
+                CFRelease(ta);
+                CFRelease(miniWin);
+                CFRelease(axApp);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    halo_native_notify("Halo AI", "Gemini 不在前台，已取消发送截图（避免发错窗口）。");
                 });
+                return;
             }
+            usleep(320000);
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                GMiniRestorePasteboard([NSPasteboard generalPasteboard], savedPb);
+            });
         }
 
         // 8. 直接写入提示词（零剪贴板污染）
@@ -790,32 +800,34 @@ void halo_ai_popup_ask_image(const char *png_path_utf8, const char *prompt_utf8)
 
 bool halo_apple_translate_show_avoiding(const char *text_utf8, double x, double min_y, double max_y) {
     if (!text_utf8 || text_utf8[0] == '\0') return false;
-    @try {
-        NSString *text = [NSString stringWithUTF8String:text_utf8];
-        if (text.length == 0) return false; // 非法 UTF-8 时 text 为 nil，不能把 (null) 当原文投递
-        __block BOOL ok = NO;
-        dispatch_block_t work = ^{
-            // 异步执行时外层 @try 已失效，块内也要兜住私有 TranslationUIServices 的异常
-            @try {
-                ok = [[HaloAppleTranslateController shared] showText:text anchorX:(CGFloat)x avoidMinY:(CGFloat)min_y avoidMaxY:(CGFloat)max_y];
-            } @catch (NSException *ex) {
-                halo_native_log([[NSString stringWithFormat:@"apple_translate exception: %@", ex.reason] UTF8String] ?: "apple_translate exception");
-                ok = NO;
+    @autoreleasepool {
+        @try {
+            NSString *text = [NSString stringWithUTF8String:text_utf8];
+            if (text.length == 0) return false; // 非法 UTF-8 时 text 为 nil，不能把 (null) 当原文投递
+            __block BOOL ok = NO;
+            dispatch_block_t work = ^{
+                // 异步执行时外层 @try 已失效，块内也要兜住私有 TranslationUIServices 的异常
+                @try {
+                    ok = [[HaloAppleTranslateController shared] showText:text anchorX:(CGFloat)x avoidMinY:(CGFloat)min_y avoidMaxY:(CGFloat)max_y];
+                } @catch (NSException *ex) {
+                    halo_native_log([[NSString stringWithFormat:@"apple_translate exception: %@", ex.reason] UTF8String] ?: "apple_translate exception");
+                    ok = NO;
+                }
+                if (!ok) {
+                    NSString *fallback = [NSString stringWithFormat:@"请把下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成地道英文；直接输出译文）：\n\n%@", text];
+                    GMiniDispatch(fallback, nil);
+                }
+            };
+            if ([NSThread isMainThread]) {
+                work();
+                return ok ? true : false;
             }
-            if (!ok) {
-                NSString *fallback = [NSString stringWithFormat:@"请把下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成地道英文；直接输出译文）：\n\n%@", text];
-                GMiniDispatch(fallback, nil);
-            }
-        };
-        if ([NSThread isMainThread]) {
-            work();
-            return ok ? true : false;
+            dispatch_async(dispatch_get_main_queue(), work);
+            return true;
+        } @catch (NSException *ex) {
+            halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_show_avoiding exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_show_avoiding exception");
+            return false;
         }
-        dispatch_async(dispatch_get_main_queue(), work);
-        return true;
-    } @catch (NSException *ex) {
-        halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_show_avoiding exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_show_avoiding exception");
-        return false;
     }
 }
 
@@ -825,37 +837,41 @@ bool halo_apple_translate_show(const char *text_utf8, double x, double y) {
 
 bool halo_apple_translate_at_cursor(const char *text_utf8) {
     if (!text_utf8 || text_utf8[0] == '\0') return false;
-    @try {
-        NSString *text = [NSString stringWithUTF8String:text_utf8];
-        if (text.length == 0) return false; // 非法 UTF-8 时 text 为 nil，UTF8String 会是 NULL
-        dispatch_block_t work = ^{
-            NSPoint mouse = [NSEvent mouseLocation];
-            halo_apple_translate_show(text.UTF8String, mouse.x, mouse.y);
-        };
-        if ([NSThread isMainThread]) {
-            work();
-        } else {
-            dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        @try {
+            NSString *text = [NSString stringWithUTF8String:text_utf8];
+            if (text.length == 0) return false; // 非法 UTF-8 时 text 为 nil，UTF8String 会是 NULL
+            dispatch_block_t work = ^{
+                NSPoint mouse = [NSEvent mouseLocation];
+                halo_apple_translate_show(text.UTF8String, mouse.x, mouse.y);
+            };
+            if ([NSThread isMainThread]) {
+                work();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), work);
+            }
+            return true;
+        } @catch (NSException *ex) {
+            halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_at_cursor exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_at_cursor exception");
+            return false;
         }
-        return true;
-    } @catch (NSException *ex) {
-        halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_at_cursor exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_at_cursor exception");
-        return false;
     }
 }
 
 void halo_apple_translate_close(void) {
-    dispatch_block_t work = ^{
+    @autoreleasepool {
+        dispatch_block_t work = ^{
+            @try {
+                [[HaloAppleTranslateController shared] close];
+            } @catch (NSException *ex) {
+                halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_close exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_close exception");
+            }
+        };
         @try {
-            [[HaloAppleTranslateController shared] close];
-        } @catch (NSException *ex) {
-            halo_native_log([[NSString stringWithFormat:@"halo_apple_translate_close exception: %@", ex.reason] UTF8String] ?: "halo_apple_translate_close exception");
-        }
-    };
-    @try {
-        if ([NSThread isMainThread]) work();
-        else dispatch_async(dispatch_get_main_queue(), work);
-    } @catch (__unused NSException *ex) {}
+            if ([NSThread isMainThread]) work();
+            else dispatch_async(dispatch_get_main_queue(), work);
+        } @catch (__unused NSException *ex) {}
+    }
 }
 
 void halo_ai_popup_close(void) {

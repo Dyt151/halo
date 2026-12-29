@@ -665,7 +665,8 @@ fn preferred_networks(interface: &str) -> Vec<String> {
     let interface = interface.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // 超时必须杀掉子进程：只放弃 recv 会让 networksetup 僵在后台反复堆积。
+        // 并发排空 stdout 再轮询退出：避免首选网络列表撑满管道缓冲（16-64KB）导致子进程阻塞死锁；
+        // 超时后强杀子进程并回收，杜绝僵尸进程堆积。
         let output = (|| {
             let mut child = std::process::Command::new("/usr/sbin/networksetup")
                 .args(["-listpreferredwirelessnetworks", &interface])
@@ -673,16 +674,21 @@ fn preferred_networks(interface: &str) -> Vec<String> {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok()?;
+            let mut stdout = child.stdout.take()?;
+            let reader = std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            });
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
+                        let buf = reader.join().ok()?;
                         if !status.success() {
                             return None;
                         }
-                        let mut buf = Vec::new();
-                        use std::io::Read;
-                        child.stdout.take()?.read_to_end(&mut buf).ok()?;
                         return Some(String::from_utf8_lossy(&buf).into_owned());
                     }
                     Ok(None) if std::time::Instant::now() < deadline => {
@@ -691,6 +697,7 @@ fn preferred_networks(interface: &str) -> Vec<String> {
                     _ => {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = reader.join();
                         return None;
                     }
                 }

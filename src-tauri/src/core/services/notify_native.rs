@@ -88,7 +88,7 @@ fn request_then_deliver(title: String, message: String) -> bool {
             return false;
         };
         let handler = RcBlock::new(move |granted: Bool, error: *mut AnyObject| {
-            let _pool = unsafe { objc2_foundation::NSAutoreleasePool::new() };
+            let _pool = objc2_foundation::NSAutoreleasePool::new();
             let error = if error.is_null() {
                 None
             } else {

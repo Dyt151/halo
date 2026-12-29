@@ -56,7 +56,7 @@ pub fn alert(title: &str, message: &str) {
         let _: () = msg_send![alert, setMessageText: nsstring(title)];
         let _: () = msg_send![alert, setInformativeText: nsstring(message)];
         let _: () = msg_send![alert, addButtonWithTitle: nsstring("好")];
-        let _: () = msg_send![alert, runModal];
+        let _: i64 = msg_send![alert, runModal];
         let _: () = msg_send![alert, release];
     }
 }

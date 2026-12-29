@@ -683,12 +683,30 @@ fn delete_keeps_image_file_for_undo_and_restores_row() {
 #[test]
 fn clear_removes_all_image_files() {
     let svc = svc(100, 100 * MB);
-    let path = temp_png();
-    let p = path.to_string_lossy().into_owned();
-    svc.insert_with_time(image_item(&p, 2, 3, 1_000), 1_000)
+    // 位于 files_dir() 内的图片应随 clear() 一并删除；位于外部目录的文件不得被误删。
+    let files_dir = crate::storage::files_dir();
+    std::fs::create_dir_all(&files_dir).unwrap();
+    let owned_path = files_dir.join(format!("qa_clear_{}.png", uuid::Uuid::new_v4()));
+    image::RgbaImage::from_pixel(2, 3, image::Rgba([1, 2, 3, 255]))
+        .save(&owned_path)
         .unwrap();
+    let external_path = temp_png();
+
+    svc.insert_with_time(
+        image_item(&owned_path.to_string_lossy(), 2, 3, 1_000),
+        1_000,
+    )
+    .unwrap();
+    svc.insert_with_time(
+        image_item(&external_path.to_string_lossy(), 2, 3, 1_001),
+        1_001,
+    )
+    .unwrap();
+
     svc.clear().unwrap();
-    assert!(!path.exists());
+    assert!(!owned_path.exists(), "files_dir() 内的图片应被清理");
+    assert!(external_path.exists(), "files_dir() 外的图片不得被删除");
+    let _ = std::fs::remove_dir_all(external_path.parent().unwrap());
 }
 
 #[test]
