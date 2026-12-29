@@ -70,7 +70,12 @@ pub trait SyncProvider: Send + Sync {
     /// 连通性/凭据测试。
     async fn test(&self, creds: &SyncCredentials) -> Result<(), SyncError>;
     /// 上传快照。
-    async fn push(&self, creds: &SyncCredentials, remote_file: &str, payload: &[u8]) -> Result<(), SyncError>;
+    async fn push(
+        &self,
+        creds: &SyncCredentials,
+        remote_file: &str,
+        payload: &[u8],
+    ) -> Result<(), SyncError>;
     /// 下载远端快照原始字节。
     async fn pull(&self, creds: &SyncCredentials, remote_file: &str) -> Result<Vec<u8>, SyncError>;
 }

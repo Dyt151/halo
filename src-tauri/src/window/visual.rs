@@ -73,13 +73,19 @@ pub fn watch_display_preferences(app: AppHandle) {
     }
 
     unsafe {
-        let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+        // NSWorkspace 通知只发到它自己的通知中心，defaultCenter 永远收不到。
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            WATCHING.store(false, Ordering::SeqCst);
+            return;
+        }
+        let center: *mut AnyObject = msg_send![workspace, notificationCenter];
         if center.is_null() {
+            WATCHING.store(false, Ordering::SeqCst);
             return;
         }
         // NSWorkspace 的常量值就是它自己的名字，直接按字符串取通知名。
-        let name: *mut AnyObject =
-            msg_send![class!(NSString), stringWithUTF8String: c"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification".as_ptr()];
+        let name: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification".as_ptr()];
         let handle = app.clone();
         let handler = RcBlock::new(move |_note: *mut AnyObject| {
             let handle = handle.clone();

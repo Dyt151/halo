@@ -43,7 +43,9 @@ impl Crypto {
         let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
         let nonce_bytes = Self::generate_nonce();
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher.encrypt(nonce, plaintext).map_err(|e| e.to_string())?;
+        let ciphertext = cipher
+            .encrypt(nonce, plaintext)
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(12 + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);

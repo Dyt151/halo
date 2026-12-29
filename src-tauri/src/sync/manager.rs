@@ -132,11 +132,12 @@ impl SyncManager {
         }
     }
 
-    async fn run_sync(&self, sync_cfg: &crate::config::settings::SyncConfig) -> Result<(), SyncError> {
+    async fn run_sync(
+        &self,
+        sync_cfg: &crate::config::settings::SyncConfig,
+    ) -> Result<(), SyncError> {
         let provider: Box<dyn SyncProvider> = match sync_cfg.provider {
-            crate::config::settings::SyncProviderKind::WebDav => {
-                Box::new(WebDavProvider::new()?)
-            }
+            crate::config::settings::SyncProviderKind::WebDav => Box::new(WebDavProvider::new()?),
             crate::config::settings::SyncProviderKind::S3 => {
                 return Err(SyncError::Provider(
                     "S3 provider is not implemented yet (P1)".to_string(),
@@ -149,7 +150,10 @@ impl SyncManager {
         // 1. 拉取远端并合并。
         let remote = self.pull_snapshot(&*provider, sync_cfg).await?;
         let merged_count = self.merge_remote(&remote)?;
-        tracing::info!("sync: merged {merged_count} remote items, {} tombstones", remote.deleted.len());
+        tracing::info!(
+            "sync: merged {merged_count} remote items, {} tombstones",
+            remote.deleted.len()
+        );
 
         // 2. 构造本地快照并推送。
         let snapshot = self.build_snapshot()?;
@@ -205,7 +209,10 @@ impl SyncManager {
         provider: &dyn SyncProvider,
         sync_cfg: &crate::config::settings::SyncConfig,
     ) -> Result<SyncSnapshot, SyncError> {
-        let raw = match provider.pull(&sync_cfg.credentials, &sync_cfg.remote_file).await {
+        let raw = match provider
+            .pull(&sync_cfg.credentials, &sync_cfg.remote_file)
+            .await
+        {
             Ok(raw) => raw,
             Err(SyncError::NotFound) => {
                 return Ok(SyncSnapshot {
@@ -221,19 +228,14 @@ impl SyncManager {
             let passphrase = sync_cfg.passphrase.clone();
             // 新版密文带 `HALO1` + 16 字节盐头，任意新设备只要口令一致即可直接派生同密钥解密；
             // 兼容旧版未带盐头密文（回退到本机 SQLite salt）。
-            const MAGIC: &[u8; 5] = b"HALO1";
-            let (salt, body) = if raw.len() > MAGIC.len() + 16 && &raw[..MAGIC.len()] == MAGIC {
-                let mut s = [0u8; 16];
-                s.copy_from_slice(&raw[MAGIC.len()..MAGIC.len() + 16]);
-                (s, raw[MAGIC.len() + 16..].to_vec())
+            // 新版密文自带盐头，解密不需要本机 salt；旧版无盐头才回退本机 salt。
+            let legacy_salt = if raw.starts_with(SNAPSHOT_MAGIC) {
+                None
             } else {
-                let s = self.get_or_create_salt().map_err(SyncError::Crypto)?;
-                (s, raw)
+                Some(self.get_or_create_salt().map_err(SyncError::Crypto)?)
             };
             tokio::task::spawn_blocking(move || {
-                let key = Crypto::derive_key(&passphrase, &salt).map_err(SyncError::Crypto)?;
-                // AEAD 校验失败无法区分「口令错」与「远端不是密文」：两条都提示。
-                Crypto::decrypt(&key, &body).map_err(|_| {
+                decrypt_snapshot_bytes(&passphrase, &raw, legacy_salt).map_err(|_| {
                     SyncError::Crypto(
                         "远端快照解密失败：口令与上传时不一致，或远端文件不是本应用加密的"
                             .to_string(),
@@ -284,18 +286,13 @@ impl SyncManager {
         snapshot: &SyncSnapshot,
         sync_cfg: &crate::config::settings::SyncConfig,
     ) -> Result<Vec<u8>, SyncError> {
-        let plain = serde_json::to_vec(snapshot).map_err(|e| SyncError::Serialization(e.to_string()))?;
+        let plain =
+            serde_json::to_vec(snapshot).map_err(|e| SyncError::Serialization(e.to_string()))?;
         if sync_cfg.encryption {
             let salt = self.get_or_create_salt().map_err(SyncError::Crypto)?;
             let passphrase = sync_cfg.passphrase.clone();
             tokio::task::spawn_blocking(move || {
-                let key = Crypto::derive_key(&passphrase, &salt).map_err(SyncError::Crypto)?;
-                let ct = Crypto::encrypt(&key, &plain).map_err(SyncError::Crypto)?;
-                let mut out = Vec::with_capacity(5 + 16 + ct.len());
-                out.extend_from_slice(b"HALO1");
-                out.extend_from_slice(&salt);
-                out.extend_from_slice(&ct);
-                Ok(out)
+                encrypt_snapshot_bytes(&passphrase, &salt, &plain).map_err(SyncError::Crypto)
             })
             .await
             .map_err(|e| SyncError::Crypto(format!("加密任务异常：{e}")))?
@@ -371,10 +368,11 @@ impl SyncManager {
             return Err(AppError::new(3003, "请填写服务器地址"));
         }
         let provider: Box<dyn SyncProvider> = match provider_kind {
-            crate::config::settings::SyncProviderKind::WebDav => Box::new(
-                WebDavProvider::new()
-                    .map_err(|e| AppError::with_details(3006, "初始化网络客户端失败", e.to_string()))?,
-            ),
+            crate::config::settings::SyncProviderKind::WebDav => {
+                Box::new(WebDavProvider::new().map_err(|e| {
+                    AppError::with_details(3006, "初始化网络客户端失败", e.to_string())
+                })?)
+            }
             crate::config::settings::SyncProviderKind::S3 => {
                 return Err(AppError::new(3004, "S3 同步尚未实现"))
             }
@@ -412,7 +410,12 @@ fn portable_item(item: &ClipItem) -> Option<ClipItem> {
     if item.sensitive {
         return None;
     }
-    let ClipContent::Image { path, width, height } = &item.content else {
+    let ClipContent::Image {
+        path,
+        width,
+        height,
+    } = &item.content
+    else {
         return Some(item.clone());
     };
     let name = std::path::Path::new(path).file_name()?;
@@ -439,10 +442,18 @@ fn portable_item(item: &ClipItem) -> Option<ClipItem> {
 /// 也泄露了用户名。落地侧只按文件名在本地 `files/` 里查找（内容寻址，同名即同图）。
 fn to_portable(item: ClipItem) -> Option<ClipItem> {
     let item = portable_item(&item)?;
-    let ClipContent::Image { path, width, height } = &item.content else {
+    let ClipContent::Image {
+        path,
+        width,
+        height,
+    } = &item.content
+    else {
         return Some(item);
     };
-    let name = std::path::Path::new(path).file_name()?.to_string_lossy().into_owned();
+    let name = std::path::Path::new(path)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
     Some(ClipItem {
         content: ClipContent::Image {
             path: name,
@@ -451,4 +462,76 @@ fn to_portable(item: ClipItem) -> Option<ClipItem> {
         },
         ..item
     })
+}
+
+/// 加密快照魔数头：`HALO1 || 16 字节盐 || AEAD 密文`。
+const SNAPSHOT_MAGIC: &[u8; 5] = b"HALO1";
+
+/// 用口令 + 盐加密快照，盐随密文一起上传，任意设备凭口令即可解密。
+fn encrypt_snapshot_bytes(
+    passphrase: &str,
+    salt: &[u8; 16],
+    plain: &[u8],
+) -> Result<Vec<u8>, String> {
+    let key = Crypto::derive_key(passphrase, salt)?;
+    let ct = Crypto::encrypt(&key, plain)?;
+    let mut out = Vec::with_capacity(SNAPSHOT_MAGIC.len() + 16 + ct.len());
+    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.extend_from_slice(salt);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// 解密快照：优先用密文头里携带的盐（跨设备）；无盐头的旧版密文回退 `legacy_salt`。
+fn decrypt_snapshot_bytes(
+    passphrase: &str,
+    raw: &[u8],
+    legacy_salt: Option<[u8; 16]>,
+) -> Result<Vec<u8>, String> {
+    let (salt, body) = if raw.len() > SNAPSHOT_MAGIC.len() + 16
+        && &raw[..SNAPSHOT_MAGIC.len()] == SNAPSHOT_MAGIC
+    {
+        let mut s = [0u8; 16];
+        s.copy_from_slice(&raw[SNAPSHOT_MAGIC.len()..SNAPSHOT_MAGIC.len() + 16]);
+        (s, &raw[SNAPSHOT_MAGIC.len() + 16..])
+    } else {
+        let s = legacy_salt.ok_or_else(|| "旧版密文缺少本机盐".to_string())?;
+        (s, raw)
+    };
+    let key = Crypto::derive_key(passphrase, &salt)?;
+    Crypto::decrypt(&key, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_snapshot_decrypts_on_another_device_with_only_passphrase() {
+        // 设备 A：本机随机盐加密并上传（盐在密文头里）。
+        let salt_a = Crypto::generate_salt();
+        let plain = br#"{"items":[],"deleted":[],"cursor":{},"updated_at":1}"#;
+        let raw = encrypt_snapshot_bytes("correct horse", &salt_a, plain).unwrap();
+        assert!(raw.starts_with(SNAPSHOT_MAGIC));
+
+        // 设备 B：没有 A 的本机盐（legacy_salt=None），只凭口令应能解密。
+        let decrypted = decrypt_snapshot_bytes("correct horse", &raw, None).unwrap();
+        assert_eq!(decrypted, plain);
+
+        // 口令错误必须失败，而不是返回垃圾数据。
+        assert!(decrypt_snapshot_bytes("wrong", &raw, None).is_err());
+    }
+
+    #[test]
+    fn legacy_snapshot_without_salt_header_uses_local_salt() {
+        let salt = Crypto::generate_salt();
+        let key = Crypto::derive_key("pw", &salt).unwrap();
+        let raw = Crypto::encrypt(&key, b"legacy").unwrap();
+        assert_eq!(
+            decrypt_snapshot_bytes("pw", &raw, Some(salt)).unwrap(),
+            b"legacy"
+        );
+        // 无盐头又没有本机盐时明确报错。
+        assert!(decrypt_snapshot_bytes("pw", &raw, None).is_err());
+    }
 }

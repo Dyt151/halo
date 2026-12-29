@@ -81,7 +81,10 @@ fn rewrite_legacy_paths(home: &std::path::Path) {
             "UPDATE {table} SET {column} = replace({column}, ?1, ?2) \
              WHERE {column} LIKE ?3 {filter}"
         );
-        match conn.execute(&sql, rusqlite::params![old_prefix, new_prefix, format!("%{old_prefix}%")]) {
+        match conn.execute(
+            &sql,
+            rusqlite::params![old_prefix, new_prefix, format!("%{old_prefix}%")],
+        ) {
             Ok(n) => changed += n,
             Err(e) => eprintln!("重写旧路径失败（{table}.{column}）：{e}"),
         }
@@ -130,7 +133,13 @@ pub fn logs_dir() -> PathBuf {
 /// 这些目录里放着剪贴板原文、来源 App 图标、日志等用户内容，
 /// 默认 `create_dir_all` 受 umask 影响会是 0755，同机其它用户可遍历。
 pub fn ensure_dirs() -> std::io::Result<()> {
-    for dir in [data_dir(), files_dir(), icons_dir(), modules_dir(), logs_dir()] {
+    for dir in [
+        data_dir(),
+        files_dir(),
+        icons_dir(),
+        modules_dir(),
+        logs_dir(),
+    ] {
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         {

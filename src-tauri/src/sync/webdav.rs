@@ -52,7 +52,8 @@ pub fn valid_remote_file(raw: &str) -> bool {
         return false;
     }
     // 逐段检查：不允许空段与「往上跳」。
-    s.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    s.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 /// WebDAV provider（reqwest + rustls）。
@@ -124,11 +125,7 @@ impl SyncProvider for WebDavProvider {
         }
     }
 
-    async fn pull(
-        &self,
-        creds: &SyncCredentials,
-        remote_file: &str,
-    ) -> Result<Vec<u8>, SyncError> {
+    async fn pull(&self, creds: &SyncCredentials, remote_file: &str) -> Result<Vec<u8>, SyncError> {
         let url = Self::target_url(creds, remote_file)?;
         let resp = self
             .client
