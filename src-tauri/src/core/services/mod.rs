@@ -160,6 +160,18 @@ pub fn start_extension_bridge(app: &tauri::AppHandle) {
     }
 }
 
+/// 获取当前进程的本地 IPC 鉴权令牌（写入 0600 的 `settings-bridge.json`，供 `Halo.prefPane` 携带）。
+pub fn bridge_ipc_token() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        bridge::ipc_token()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ""
+    }
+}
+
 /// 处理来自 Finder 扩展 / 系统设置面板的 `halo-finder://` URL 回调。
 pub fn handle_url(app: &tauri::AppHandle, raw_url: &str) {
     #[cfg(target_os = "macos")]
@@ -234,9 +246,14 @@ pub fn unique_file_path(directory: &Path, extension: &str) -> PathBuf {
     }
 }
 
-/// 转义 AppleScript 双引号字符串内容：反斜杠与双引号。
+/// 转义 AppleScript 双引号字符串内容：反斜杠与双引号，并剔除控制字符。
 pub fn escape_applescript_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 /// 包装为 AppleScript 双引号字符串字面量（含转义）。
@@ -253,9 +270,28 @@ fn escape_shell_single_quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// 生成「在 Terminal 中进入目录」的 AppleScript，拒绝包含控制字符（如 `\x03`/`\n`）的路径，
+/// 防止 Terminal.app `do script` 写入 PTY 时触发 SIGINT 注入任意 shell 命令。
+pub fn try_terminal_cd_script(directory: &Path) -> Result<String, String> {
+    let raw = directory.to_string_lossy();
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("目标目录路径包含非法控制字符，已拒绝通过 AppleScript 打开终端".to_string());
+    }
+    let cd = escape_shell_single_quoted(&raw);
+    Ok(format!(
+        "tell application \"Terminal\" to do script \"cd {}\"",
+        escape_applescript_string(&cd)
+    ))
+}
+
 /// 生成「在 Terminal 中进入目录」的 AppleScript（`cd` 到目标目录）。
 pub fn terminal_cd_script(directory: &Path) -> String {
-    let cd = escape_shell_single_quoted(&directory.to_string_lossy());
+    let sanitized: String = directory
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let cd = escape_shell_single_quoted(&sanitized);
     format!(
         "tell application \"Terminal\" to do script \"cd {}\"",
         escape_applescript_string(&cd)
@@ -302,10 +338,7 @@ mod tests {
     use std::fs;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "halo-services-{}-{name}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("halo-services-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create scratch dir");
         dir
@@ -392,7 +425,12 @@ mod tests {
     #[test]
     fn action_protocol_matches_extension_strings() {
         // 这些字符串同时出现在 Swift 的 Action enum 里，改动必须两边同步。
-        let expected = ["newTextFile", "newMarkdownFile", "copyPath", "openInTerminal"];
+        let expected = [
+            "newTextFile",
+            "newMarkdownFile",
+            "copyPath",
+            "openInTerminal",
+        ];
         let actual: Vec<&str> = ServiceAction::ALL
             .iter()
             .map(ServiceAction::message)
@@ -410,7 +448,10 @@ mod tests {
         let a = PathBuf::from("/Users/demo/Desktop/a.txt");
         let b = PathBuf::from("/Users/demo/Desktop/中文 目录");
         assert_eq!(
-            format_paths_for_copy(std::slice::from_ref(&a), Some(Path::new("/Users/demo/Desktop"))),
+            format_paths_for_copy(
+                std::slice::from_ref(&a),
+                Some(Path::new("/Users/demo/Desktop"))
+            ),
             Some("/Users/demo/Desktop/a.txt".to_string())
         );
         assert_eq!(

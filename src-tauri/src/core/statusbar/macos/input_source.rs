@@ -142,7 +142,13 @@ fn apple_layout_label(normalized_id: &str) -> Option<String> {
 const SETTINGS_MARKERS: [&str; 4] = ["setting", "preference", "config", "setup"];
 
 /// 这些子目录里可能藏着设置 App（微信输入法就放在 `Contents/MacOS` 里）。
-const SETTINGS_DIRS: [&str; 5] = ["MacOS", "Helpers", "Applications", "Resources", "XPCServices"];
+const SETTINGS_DIRS: [&str; 5] = [
+    "MacOS",
+    "Helpers",
+    "Applications",
+    "Resources",
+    "XPCServices",
+];
 
 /// bundle id → 设置 App 路径；找不到也缓存 `None`，免得每次快照都扫盘。
 static SETTINGS_APPS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
@@ -157,9 +163,7 @@ pub fn settings_app(bundle_id: &str) -> Option<String> {
         return hit.clone();
     }
     let found = unsafe { bundle_path(bundle_id) }.and_then(|bundle| find_settings_app(&bundle));
-    cache
-        .lock_ok()
-        .insert(bundle_id.to_string(), found.clone());
+    cache.lock_ok().insert(bundle_id.to_string(), found.clone());
     found
 }
 
@@ -168,7 +172,8 @@ unsafe fn bundle_path(bundle_id: &str) -> Option<PathBuf> {
     let cf_id = cf::cfstr(bundle_id)?;
     let result = (|| {
         let class = objc2::runtime::AnyClass::get("NSBundle")?;
-        let bundle: *mut AnyObject = msg_send![class, bundleWithIdentifier: cf_id as *mut AnyObject];
+        let bundle: *mut AnyObject =
+            msg_send![class, bundleWithIdentifier: cf_id as *mut AnyObject];
         if bundle.is_null() {
             return None;
         }
@@ -199,21 +204,68 @@ fn find_settings_app(bundle: &Path) -> Option<String> {
 }
 
 /// 打开输入法自己的设置 App。路径只可能是 [`find_settings_app`] 从输入法包内
-/// 扫出来的，这里再校验一次后缀和所在目录，不接受任何调用方拼出来的路径。
+/// 扫出来的，这里做 canonicalize 路径归属校验并核对缓存，杜绝 `..` 路径穿越。
 pub fn open_settings_app(path: &str) -> Result<(), String> {
-    let in_input_methods = path.starts_with("/Library/Input Methods/")
-        || path.starts_with("/System/Library/Input Methods/")
-        || path.starts_with(&format!(
-            "{}/Library/Input Methods/",
-            std::env::var("HOME").unwrap_or_default()
-        ));
-    if !in_input_methods || !path.ends_with(".app") {
+    if path.is_empty() || path.chars().any(|c| c.is_control()) {
         return Err("找不到该输入法的设置程序".to_string());
     }
+    let raw = Path::new(path);
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("找不到该输入法的设置程序".to_string());
+    }
+    let canonical =
+        std::fs::canonicalize(raw).map_err(|_| "找不到该输入法的设置程序".to_string())?;
+    if !canonical.is_dir() || canonical.extension().and_then(|e| e.to_str()) != Some("app") {
+        return Err("找不到该输入法的设置程序".to_string());
+    }
+
+    let mut allowed_roots = vec![
+        PathBuf::from("/Library/Input Methods"),
+        PathBuf::from("/System/Library/Input Methods"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            allowed_roots.push(PathBuf::from(home).join("Library/Input Methods"));
+        }
+    }
+    let in_input_methods = allowed_roots.iter().any(|root| {
+        let root_real = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        canonical.starts_with(&root_real)
+    });
+    if !in_input_methods {
+        return Err("找不到该输入法的设置程序".to_string());
+    }
+
+    // 二次校验：必须是已扫描到的设置 App，或其名称符合输入法内嵌设置程序命名约定。
+    let known_in_cache = SETTINGS_APPS
+        .get()
+        .and_then(|m| {
+            m.lock().ok().map(|map| {
+                map.values()
+                    .flatten()
+                    .any(|cached| std::fs::canonicalize(cached).ok().as_ref() == Some(&canonical))
+            })
+        })
+        .unwrap_or(false);
+    let matches_marker = canonical
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            let low = s.to_lowercase();
+            SETTINGS_MARKERS.iter().any(|marker| low.contains(marker))
+        })
+        .unwrap_or(false);
+    if !known_in_cache && !matches_marker {
+        return Err("找不到该输入法的设置程序".to_string());
+    }
+
     // `open` 只是把请求交给 LaunchServices，秒回；等退出码才能把「路径没了」
     // 这类失败如实报给用户，而不是点完什么都没发生。
     let output = std::process::Command::new("/usr/bin/open")
-        .arg(path)
+        .arg(&canonical)
         .output()
         .map_err(|e| format!("打开失败：{e}"))?;
     if output.status.success() {
@@ -318,11 +370,15 @@ pub fn select(id: &str) -> Result<(), String> {
         if list.is_null() {
             return Err("读不到输入法列表".to_string());
         }
-        let target = cf::array_at(list, 0);
-        let status = if target.is_null() {
+        let status = if cf::array_count(list) <= 0 {
             -1
         } else {
-            TISSelectInputSource(target)
+            let target = cf::array_at(list, 0);
+            if target.is_null() {
+                -1
+            } else {
+                TISSelectInputSource(target)
+            }
         };
         cf::release(list);
         if status == 0 {
@@ -562,7 +618,12 @@ mod tests {
         // 英文本地化下 SCIM 两条中文规则都不命中，退回显示名首字母——这是正版行为，
         // 不能因为第三方输入法改了牌子就顺手改掉。
         assert_eq!(
-            short_label("com.apple.inputmethod.SCIM.ITABC", "Pinyin – Simplified", &[]).as_deref(),
+            short_label(
+                "com.apple.inputmethod.SCIM.ITABC",
+                "Pinyin – Simplified",
+                &[]
+            )
+            .as_deref(),
             Some("P")
         );
         assert_eq!(

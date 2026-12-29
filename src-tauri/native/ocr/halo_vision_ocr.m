@@ -11,11 +11,16 @@ char *halo_ocr_recognize_file(const char *path_utf8) {
         return NULL;
     }
     @autoreleasepool {
+      @try {
         NSString *path = [NSString stringWithUTF8String:path_utf8];
-        if (!path || path.length == 0) {
+        if (!path || path.length == 0 ||
+            ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
             return NULL;
         }
         NSURL *url = [NSURL fileURLWithPath:path];
+        if (!url) {
+            return NULL;
+        }
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithURL:url options:@{}];
         if (!handler) {
             return NULL;
@@ -39,6 +44,7 @@ char *halo_ocr_recognize_file(const char *path_utf8) {
 
         NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:observations.count];
         for (VNRecognizedTextObservation *obs in observations) {
+            if (![obs isKindOfClass:[VNRecognizedTextObservation class]]) continue;
             VNRecognizedText *top = [obs topCandidates:1].firstObject;
             if (top && top.string.length > 0) {
                 [lines addObject:top.string];
@@ -54,6 +60,10 @@ char *halo_ocr_recognize_file(const char *path_utf8) {
             return NULL;
         }
         return strdup(utf8);
+      } @catch (NSException *exception) {
+        // Vision 对损坏图片可能抛异常，不能穿过 C ABI 边界
+        return NULL;
+      }
     }
 }
 

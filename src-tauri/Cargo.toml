@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Halo — an open-source, extensible clipboard manager"
 authors = ["Halo contributors"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.85"
 # 存在 src/main.rs 与 src/bin/halo_import.rs 两个二进制，显式指定主二进制，
 # 否则 tauri build 无法推断。
 default-run = "halo"

@@ -43,7 +43,13 @@ if [ -f "$ROOT/src-tauri/icons/icon.icns" ]; then
 fi
 
 echo "→ 签名 Halo.prefPane ($IDENTITY)"
-codesign --force --sign "$IDENTITY" "$OUT"
+# 与主包一致开 hardened runtime，否则主进程 Library Validation 会拒载 prefPane 代码；
+# --timestamp 需要真实证书 + 联网 TSA，ad-hoc/本地证书时跳过。
+SIGN_ARGS=(--force --options runtime --sign "$IDENTITY")
+case "$IDENTITY" in
+    "Developer ID Application:"*) SIGN_ARGS+=(--timestamp) ;;
+esac
+codesign "${SIGN_ARGS[@]}" "$OUT"
 codesign --verify --deep --strict "$OUT"
 
 if [ "${1:-}" = "--build-only" ]; then

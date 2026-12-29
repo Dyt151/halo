@@ -152,8 +152,9 @@ impl AnimState {
     }
 
     fn is_animating(&self, now: Instant) -> bool {
-        self.burst_started
-            .is_some_and(|start| now.saturating_duration_since(start).as_secs_f64() < glyph::BURST_CYCLE)
+        self.burst_started.is_some_and(|start| {
+            now.saturating_duration_since(start).as_secs_f64() < glyph::BURST_CYCLE
+        })
     }
 }
 
@@ -166,11 +167,7 @@ struct Live {
 }
 
 impl Live {
-    fn frame(
-        &self,
-        phase: Option<glyph::ChargingPhase>,
-        ime: Option<glyph::ImeFlash>,
-    ) -> Frame {
+    fn frame(&self, phase: Option<glyph::ChargingPhase>, ime: Option<glyph::ImeFlash>) -> Frame {
         Frame {
             rgba: glyph::render_with_ime(&self.spec, &self.palette, phase, ime),
             tooltip: self.tooltip.clone(),
@@ -222,7 +219,11 @@ fn run(app: AppHandle, config: ConfigService) {
     let mut last: Option<Frame> = None;
     let mut live: Option<Live> = None;
     let mut anim: Option<AnimState> = None;
-    let mut last_poll = Instant::now() - POLL;
+    let mut last_poll = Instant::now()
+        .checked_sub(POLL)
+        .unwrap_or_else(Instant::now);
+    // 动画/闪烁画过之后必须强制补一帧静态图，否则 visual_same 会让图标卡在最后一帧。
+    let mut needs_static_redraw = false;
     loop {
         let now = Instant::now();
         let flash = flash_at(now);
@@ -234,8 +235,12 @@ fn run(app: AppHandle, config: ConfigService) {
                 Some(read) => {
                     anim = next_anim(anim, &read.spec, now);
                     let animating = anim.as_ref().is_some_and(|a| a.is_animating(now));
+                    if animating || flash.is_some() {
+                        needs_static_redraw = true;
+                    }
                     let visual_same = !animating
                         && flash.is_none()
+                        && !needs_static_redraw
                         && live.as_ref().is_some_and(|prev| {
                             prev.spec == read.spec
                                 && prev.palette == read.palette
@@ -252,6 +257,9 @@ fn run(app: AppHandle, config: ConfigService) {
                     } else {
                         let frame = read.frame(anim.as_ref().and_then(|a| a.phase(now)), flash);
                         push(&app, &mut last, frame, !animating && flash.is_none());
+                        if !animating && flash.is_none() {
+                            needs_static_redraw = false;
+                        }
                     }
                     live = Some(read);
                 }
@@ -265,8 +273,13 @@ fn run(app: AppHandle, config: ConfigService) {
             // 字牌与插电脉冲按帧重画；静态与常驻充电时保持 200ms 低功耗空转。
             let animating = anim.as_ref().is_some_and(|a| a.is_animating(now));
             if animating || flash.is_some() {
+                needs_static_redraw = true;
                 let frame = read.frame(anim.as_ref().and_then(|a| a.phase(now)), flash);
                 push(&app, &mut last, frame, false);
+            } else if needs_static_redraw {
+                // 动画/字牌刚结束：立即补画一帧静态图标，避免在下次 2s 轮询前僵在末帧。
+                needs_static_redraw = false;
+                push(&app, &mut last, read.frame(None, None), true);
             }
         }
         let animating = anim.as_ref().is_some_and(|a| a.is_animating(now));
@@ -312,9 +325,9 @@ fn next_anim(
             last_percent: percent,
         }),
         Some(mut state) => {
-            let burst_done = state
-                .burst_started
-                .is_some_and(|start| now.saturating_duration_since(start).as_secs_f64() >= glyph::BURST_CYCLE);
+            let burst_done = state.burst_started.is_some_and(|start| {
+                now.saturating_duration_since(start).as_secs_f64() >= glyph::BURST_CYCLE
+            });
             if burst_done {
                 state.burst_started = None;
             }

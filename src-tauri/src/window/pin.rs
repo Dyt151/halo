@@ -48,8 +48,16 @@ pub(crate) fn compute_pin_size(
     work_h: f64,
 ) -> (f64, f64) {
     let scale = scale.max(1.0);
-    let mut w = if img_w > 0 { img_w as f64 / scale } else { 420.0 };
-    let mut h = if img_h > 0 { img_h as f64 / scale } else { 300.0 };
+    let mut w = if img_w > 0 {
+        img_w as f64 / scale
+    } else {
+        420.0
+    };
+    let mut h = if img_h > 0 {
+        img_h as f64 / scale
+    } else {
+        300.0
+    };
 
     let max_side = w.max(h);
     if max_side < 180.0 && max_side > 0.0 {
@@ -104,19 +112,26 @@ fn spawn_pin_window(app: &AppHandle, payload: PinImagePayload) -> Result<String,
     let label = format!("{PIN_WINDOW_PREFIX}{seq}");
 
     let (origin_x, origin_y, work_w, work_h, _scale) = pick_monitor_area(app);
-    let win_w = payload.initial_width;
-    let win_h = payload.initial_height;
+    let win_w = if payload.initial_width.is_finite() {
+        payload.initial_width.clamp(100.0, work_w.max(100.0))
+    } else {
+        480.0
+    };
+    let win_h = if payload.initial_height.is_finite() {
+        payload.initial_height.clamp(70.0, work_h.max(70.0))
+    } else {
+        320.0
+    };
 
     let open_count = pin_payloads().lock_ok().len() as f64;
     let offset = (open_count % 6.0) * 24.0;
-    let pos_x = (origin_x + (work_w - win_w) / 2.0 + offset).clamp(
-        origin_x + FLOAT_MARGIN,
-        (origin_x + work_w - win_w - FLOAT_MARGIN).max(origin_x),
-    );
-    let pos_y = (origin_y + (work_h - win_h) / 2.0 + offset).clamp(
-        origin_y + FLOAT_MARGIN,
-        (origin_y + work_h - win_h - FLOAT_MARGIN).max(origin_y),
-    );
+    // clamp 要求 min <= max：窗口比工作区大时 max 退化为 min，贴左上角而不是 panic。
+    let min_x = origin_x + FLOAT_MARGIN;
+    let min_y = origin_y + FLOAT_MARGIN;
+    let pos_x = (origin_x + (work_w - win_w) / 2.0 + offset)
+        .clamp(min_x, (origin_x + work_w - win_w - FLOAT_MARGIN).max(min_x));
+    let pos_y = (origin_y + (work_h - win_h) / 2.0 + offset)
+        .clamp(min_y, (origin_y + work_h - win_h - FLOAT_MARGIN).max(min_y));
 
     let clip_id = payload.clip_id;
     let kind = payload.kind.clone();
@@ -255,6 +270,9 @@ pub fn close_all_pin_windows(app: &AppHandle) -> usize {
 
 /// 围绕窗口当前中心点等比缩放贴图窗口，缩放后刷新圆角阴影。
 pub fn resize_pin_window(window: &WebviewWindow, width: f64, height: f64) -> Result<(), String> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err("贴图尺寸不合法".to_string());
+    }
     if !window.label().starts_with(PIN_WINDOW_PREFIX) {
         return Err("仅贴图窗口支持缩放".to_string());
     }
@@ -273,8 +291,9 @@ pub fn resize_pin_window(window: &WebviewWindow, width: f64, height: f64) -> Res
         })
         .unwrap_or((1600.0, 1000.0));
 
-    let mut target_w = width.max(100.0);
-    let mut target_h = height.max(70.0);
+    let up = (100.0 / width).max(70.0 / height).max(1.0);
+    let mut target_w = width * up;
+    let mut target_h = height * up;
     let down = (max_w / target_w).min(max_h / target_h).min(1.0);
     target_w = (target_w * down).round();
     target_h = (target_h * down).round();

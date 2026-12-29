@@ -59,6 +59,10 @@ unsafe fn from_ns(obj: *mut AnyObject) -> Option<String> {
     if obj.is_null() {
         return None;
     }
+    let is_string: Bool = msg_send![obj, isKindOfClass: class!(NSString)];
+    if !bool::from(is_string) {
+        return None;
+    }
     let utf8: *const c_char = msg_send![obj, UTF8String];
     if utf8.is_null() {
         return None;
@@ -223,6 +227,9 @@ unsafe fn defaults() -> *mut AnyObject {
 
 /// 读一个布尔项；「没有这条记录」返回 `fallback`（区别于记录本身就是 false）。
 unsafe fn read_bool(defaults: *mut AnyObject, key: &str, fallback: bool) -> bool {
+    if defaults.is_null() {
+        return fallback;
+    }
     let ns_key = ns_string(key);
     let raw: *mut AnyObject = msg_send![defaults, objectForKey: ns_key];
     if raw.is_null() {
@@ -238,7 +245,9 @@ fn status_bar_visible() -> bool {
     unsafe {
         let d = defaults();
         let value = read_bool(d, STATUS_ICON_KEY, true);
-        let _: () = msg_send![d, release];
+        if !d.is_null() {
+            let _: () = msg_send![d, release];
+        }
         value
     }
 }
@@ -251,6 +260,9 @@ fn write_status_bar_visible(visible: bool) -> Result<(), String> {
         let _pool = unsafe { Pool::new() };
         unsafe {
             let d = defaults();
+            if d.is_null() {
+                return Err("无法打开 SayAll 偏好域".to_string());
+            }
             let num: *mut AnyObject =
                 msg_send![class!(NSNumber), numberWithBool: Bool::from(visible)];
             let _: () = msg_send![d, setObject: num, forKey: ns_string(STATUS_ICON_KEY)];
@@ -363,7 +375,11 @@ pub fn state() -> State {
         installed: found.is_some(),
         status_bar_icon_supported: supported,
         // 低版本不读这个键，报「已隐藏」是把一个空转说成生效了。
-        status_bar_visible: if supported { status_bar_visible() } else { true },
+        status_bar_visible: if supported {
+            status_bar_visible()
+        } else {
+            true
+        },
         version,
         running: is_running(),
     }
@@ -381,7 +397,8 @@ pub fn quit() -> Result<State, String> {
 }
 
 pub fn set_status_bar_visible(visible: bool) -> Result<State, String> {
-    let (path, version) = find_app().ok_or_else(|| "没在这台 Mac 上找到无线麦 SayAll".to_string())?;
+    let (path, version) =
+        find_app().ok_or_else(|| "没在这台 Mac 上找到无线麦 SayAll".to_string())?;
     if !super::supports_status_icon_toggle(&version) {
         return Err(format!(
             "SayAll {} 没有「菜单栏显示图标」这个设置，图标是启动时无条件画的。升级到 {} 及以上才能在这里关掉。",

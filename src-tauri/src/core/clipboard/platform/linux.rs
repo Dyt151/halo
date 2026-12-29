@@ -24,8 +24,7 @@ impl Default for LinuxClipboardPort {
 
 impl ClipboardPort for LinuxClipboardPort {
     fn read(&self) -> Result<ClipContent, ClipError> {
-        let mut clipboard =
-            Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
+        let mut clipboard = Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
         match clipboard.get_text() {
             Ok(text) if !text.trim().is_empty() => Ok(ClipContent::Text(text)),
             _ => match clipboard.get().html() {
@@ -36,8 +35,7 @@ impl ClipboardPort for LinuxClipboardPort {
     }
 
     fn write(&self, content: &ClipContent) -> Result<(), ClipError> {
-        let mut clipboard =
-            Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
+        let mut clipboard = Clipboard::new().map_err(|e| ClipError::Operation(e.to_string()))?;
         match content {
             ClipContent::Text(text) => clipboard
                 .set_text(text.clone())
@@ -47,8 +45,7 @@ impl ClipboardPort for LinuxClipboardPort {
                 .map_err(|e| ClipError::Operation(e.to_string())),
             // 文件列表：写入 uri-list 多文件剪贴板格式。
             ClipContent::Files(files) => {
-                let paths: Vec<&std::path::Path> =
-                    files.iter().map(std::path::Path::new).collect();
+                let paths: Vec<&std::path::Path> = files.iter().map(std::path::Path::new).collect();
                 clipboard
                     .set()
                     .file_list(&paths)
@@ -65,8 +62,7 @@ impl ClipboardPort for LinuxClipboardPort {
         }
         let digest = hasher.finalize();
         Ok(u64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
-            digest[7],
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
         ]))
     }
 

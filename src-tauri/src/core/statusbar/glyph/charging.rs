@@ -217,8 +217,8 @@ pub fn charging_frame(
     let visible_fill = visible_fraction(battery_progress, top_gap_width);
     let endpoint = last_visible_progress(battery_progress, top_gap_width);
 
-    let heartbeat_steps = ((HEARTBEAT_DURATION * CHARGING_FPS).round() as usize)
-        .clamp(1, phase.steps_per_cycle);
+    let heartbeat_steps =
+        ((HEARTBEAT_DURATION * CHARGING_FPS).round() as usize).clamp(1, phase.steps_per_cycle);
     let travel_steps = (phase.steps_per_cycle - heartbeat_steps).max(1);
     let travel_fraction = (phase.step as f64 / travel_steps as f64).min(1.0);
     let head = endpoint * travel_fraction;
@@ -265,14 +265,11 @@ pub fn charging_frame(
     };
 
     let minimum_tail_fill = MIN_VISIBLE_FILL_RATIO * visible_arc_length;
-    let tail_length =
-        (TAIL_RATIO * visible_arc_length).min(MAX_TAIL_TO_FILL_RATIO * visible_fill);
+    let tail_length = (TAIL_RATIO * visible_arc_length).min(MAX_TAIL_TO_FILL_RATIO * visible_fill);
     let tail = if visible_fill >= minimum_tail_fill && head > 0.0 && tail_length > 0.0 {
         let visible_head = visible_fraction(head, top_gap_width);
-        let start = progress_for_visible_fraction(
-            (visible_head - tail_length).max(0.0),
-            top_gap_width,
-        );
+        let start =
+            progress_for_visible_fraction((visible_head - tail_length).max(0.0), top_gap_width);
         let end = progress_for_visible_fraction(visible_head, top_gap_width);
         Some((start, end))
     } else {
@@ -299,4 +296,3 @@ pub fn charging_frame(
         bolt_arc_color_amount,
     })
 }
-

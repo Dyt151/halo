@@ -6,7 +6,9 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
 use crate::config::ConfigService;
-use crate::core::clipboard::types::{hash_content, ClipContent, ClipEvent, ClipItem, ContentType, SyncState};
+use crate::core::clipboard::types::{
+    hash_content, ClipContent, ClipEvent, ClipItem, ContentType, SyncState,
+};
 use crate::core::history::HistoryService;
 use crate::core::hotkey::HotkeyManager;
 use crate::core::paste::{PasteOutcome, PasteService};
@@ -67,12 +69,19 @@ impl AppState {
         }
 
         let remote = event.remote;
+        // 先基于原始内容计算去重哈希：Encrypt 策略每次生成随机 nonce，
+        // 若对密文算哈希会破坏重复复制去重；Mask 策略已在脱敏串内含原哈希短前缀，同样保持稳定。
+        let plaintext_hash = hash_content(&event.content);
         // 敏感内容统一走 `sensitivity::apply`：捕获、导入等所有入库路径共用
         // 同一套策略，避免某条旁路把密码按明文存下来。
         let (sensitive, content) =
             crate::core::sensitivity::apply(&self.sensitivity, cfg.sensitivity, event.content)?;
 
-        let hash = hash_content(&content);
+        let hash = if crate::core::sensitivity::is_encrypted(&content) {
+            plaintext_hash
+        } else {
+            hash_content(&content)
+        };
         // 来源 App 图标导出（尽力而为，失败静默降级为 None）。
         // 通用剪贴板来自另一台设备，前台 App 的图标不是真实来源，直接留空。
         let source_app_icon = if remote {
@@ -121,9 +130,11 @@ impl AppState {
 
                 // 通知前端（clipboard://changed）与进程内总线（history://created）。
                 let _ = self.app.emit(crate::events::CLIPBOARD_CHANGED, &saved);
-                self.bus.publish(crate::events::HISTORY_CREATED, payload.clone());
+                self.bus
+                    .publish(crate::events::HISTORY_CREATED, payload.clone());
                 // 广播给运行中的模块。
-                self.modules.broadcast(crate::events::CLIPBOARD_CHANGED, payload);
+                self.modules
+                    .broadcast(crate::events::CLIPBOARD_CHANGED, payload);
 
                 // 图片/文件入库后同步更新 `~/.halo/recent-media.json`，
                 // 让刘海「最近剪贴」直接引用原文件（零重复落盘、零双倍存储）。
@@ -240,13 +251,25 @@ impl AppState {
             let Some(home) = dirs::home_dir() else {
                 return;
             };
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::{Mutex, OnceLock};
+            static RECENT_MEDIA_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let _guard = RECENT_MEDIA_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
             let dir = home.join(".halo");
             let _ = std::fs::create_dir_all(&dir);
-            let tmp = dir.join("recent-media.json.tmp");
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!("recent-media.{}.{}.tmp", std::process::id(), seq));
             let dst = dir.join("recent-media.json");
             if let Ok(bytes) = serde_json::to_vec(&entries) {
                 if std::fs::write(&tmp, bytes).is_ok() {
                     let _ = std::fs::rename(&tmp, &dst);
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
                 }
             }
         });

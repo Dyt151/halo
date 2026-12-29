@@ -75,8 +75,8 @@ pub struct Config {
     /// 回贴是不可逆的对外操作，macOS 习惯默认不把单击绑到它上。
     #[serde(default)]
     pub paste_on_single_click: bool,
-    /// 音效。
-    #[serde(default)]
+    /// 音效（与 Config::default 一致默认开，旧配置缺字段时不被静默关掉）。
+    #[serde(default = "default_true")]
     pub sound_enabled: bool,
     /// 面板内数字快捷键（⌘1~9 回贴第 N 条）。
     ///
@@ -231,7 +231,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-pub use hotkey::HotkeyConfig;
 pub(crate) use hotkey::default_toggle_hotkey;
+pub use hotkey::HotkeyConfig;
 pub use statusbar::StatusBarConfig;
 pub use sync::{SyncConfig, SyncCredentials, SyncProviderKind};

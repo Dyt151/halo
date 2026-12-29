@@ -1,8 +1,8 @@
 //! 菜单栏图标的几何、配色与光栅化回归测试。
 
-use super::*;
 use super::charging::gap_fraction;
 use super::palette::{contrast_ratio, relative_luminance};
+use super::*;
 
 fn spec(battery: Option<u8>, center: CenterGlyph, volume: Option<f64>) -> GlyphSpec {
     GlyphSpec {
@@ -234,7 +234,12 @@ fn visible_fraction_round_trips_outside_the_gap() {
 
 #[test]
 fn automatic_highlight_clears_the_contrast_floor() {
-    for base in [[255, 214, 10], [48, 209, 88], [255, 69, 58], [120, 120, 120]] {
+    for base in [
+        [255, 214, 10],
+        [48, 209, 88],
+        [255, 69, 58],
+        [120, 120, 120],
+    ] {
         let highlight = automatic_highlight(base);
         assert!(
             contrast_ratio(base, highlight) >= 1.75,
@@ -406,7 +411,9 @@ mod raster {
         };
         let img = render(&charging, &palette);
         // 充电时弧是绿的、中心图形与音量是墨色：一张图里两种颜色。
-        assert!(img.chunks(4).any(|px| px[3] > 200 && px[..3] == palette.charging));
+        assert!(img
+            .chunks(4)
+            .any(|px| px[3] > 200 && px[..3] == palette.charging));
         assert!(img
             .chunks(4)
             .any(|px| px[3] > 200 && px[..3] == [255, 255, 255]));
@@ -522,8 +529,7 @@ mod raster {
         // 尾焰用的是「自动提亮/压暗」后的电池色，会在环上留下高亮像素。
         let highlight = automatic_highlight(palette.charging);
         let seen = early.chunks(4).any(|px| {
-            px[3] > 200
-                && (0..3).all(|c| (px[c] as i32 - highlight[c] as i32).abs() <= 4)
+            px[3] > 200 && (0..3).all(|c| (px[c] as i32 - highlight[c] as i32).abs() <= 4)
         });
         assert!(seen, "扫光高亮没画出来：{highlight:?}");
     }
@@ -649,7 +655,10 @@ mod raster {
     fn wifi_mark_is_the_measured_symbol_size() {
         // 用户对比出来的第二个 bug：中心符号只有正版的一套兜底矢量那么大
         // （倍率 1.0），正版菜单栏上那枚是 SF Symbol @ 38×1.5。
-        let img = render(&sample(None, wifi(3, true, true), None), &Palette::template());
+        let img = render(
+            &sample(None, wifi(3, true, true), None),
+            &Palette::template(),
+        );
         let box_ = ink_box(&img);
         let (x0, y0, x1, y1) = box_;
         let to_units = |px: f64| px * CANVAS / IMAGE_SIZE as f64;

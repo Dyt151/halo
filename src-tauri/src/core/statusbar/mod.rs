@@ -22,7 +22,7 @@ mod other;
 #[cfg(not(target_os = "macos"))]
 use other as platform;
 
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use serde::Serialize;
 
@@ -400,7 +400,6 @@ impl GlyphState {
         }
     }
 }
-
 
 mod api;
 mod spec;

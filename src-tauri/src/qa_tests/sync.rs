@@ -85,7 +85,9 @@ fn merge_does_not_touch_existing_local_items() {
 fn remote_tombstone_deletes_older_local_item() {
     let (manager, history) = setup();
     let created = 1_500_000_000_000;
-    history.insert_with_time(item("被别的设备删了", created), created).unwrap();
+    history
+        .insert_with_time(item("被别的设备删了", created), created)
+        .unwrap();
     let hash = item("被别的设备删了", created).hash;
 
     let remote = snapshot(
@@ -121,7 +123,9 @@ fn remote_tombstone_keeps_item_copied_again_after_delete() {
 fn tombstoned_item_is_not_resurrected_by_remote_snapshot() {
     let (manager, history) = setup();
     let created = 1_500_000_000_000;
-    let id = history.insert_with_time(item("删了别再回来", created), created).unwrap();
+    let id = history
+        .insert_with_time(item("删了别再回来", created), created)
+        .unwrap();
     history.delete(id).unwrap();
 
     // 远端快照里还留着这条（另一台设备还没同步过）。
@@ -134,17 +138,24 @@ fn tombstoned_item_is_not_resurrected_by_remote_snapshot() {
 fn copying_again_clears_the_tombstone() {
     let (manager, history) = setup();
     let created = 1_500_000_000_000;
-    let id = history.insert_with_time(item("还要", created), created).unwrap();
+    let id = history
+        .insert_with_time(item("还要", created), created)
+        .unwrap();
     history.delete(id).unwrap();
 
     // 用户又复制了一次同样的内容（created_at 刷新为当前）。
     let again = created + 10_000;
-    history.insert_with_time(item("还要", again), again).unwrap();
+    history
+        .insert_with_time(item("还要", again), again)
+        .unwrap();
 
-    let remote = snapshot(vec![], vec![SyncTombstone {
-        hash: item("还要", again).hash,
-        deleted_at: created,
-    }]);
+    let remote = snapshot(
+        vec![],
+        vec![SyncTombstone {
+            hash: item("还要", again).hash,
+            deleted_at: created,
+        }],
+    );
     manager.merge_remote(&remote).unwrap();
     assert_eq!(history.all().unwrap().len(), 1);
 }

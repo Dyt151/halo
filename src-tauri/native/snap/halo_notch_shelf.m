@@ -83,7 +83,34 @@ static NSScreen *HaloPreferredNotchScreen(void) {
 }
 
 static NSString *HaloShelfRootDir(void) {
-    return [NSHomeDirectory() stringByAppendingPathComponent:@".halo/notch-shelf"];
+    return [[NSHomeDirectory() stringByAppendingPathComponent:@".halo/notch-shelf"] stringByStandardizingPath];
+}
+
+static NSString *HaloShelfIncomingDir(void) {
+    return [[HaloShelfRootDir() stringByAppendingPathComponent:@"_incoming"] stringByStandardizingPath];
+}
+
+/// 严格校验 `itemDir` 是 `~/.halo/notch-shelf/<uuid>` 的直接子目录（且不是 `_incoming`），
+/// 防止 `index.json` 损坏或被篡改时递归删除外部用户目录。
+static BOOL HaloIsSafeShelfItemDir(NSString *itemDir) {
+    if (itemDir.length == 0) return NO;
+    NSString *stdDir = [itemDir stringByStandardizingPath];
+    NSString *root = HaloShelfRootDir();
+    NSString *parent = [stdDir stringByDeletingLastPathComponent];
+    if (![parent isEqualToString:root]) return NO;
+    NSString *name = stdDir.lastPathComponent;
+    if (name.length == 0 || [name isEqualToString:@"."] || [name isEqualToString:@".."] || [name isEqualToString:@"_incoming"]) {
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL HaloIsPathStrictlyUnderDir(NSString *path, NSString *dir) {
+    if (path.length == 0 || dir.length == 0) return NO;
+    NSString *stdPath = [path stringByStandardizingPath];
+    NSString *stdDir = [dir stringByStandardizingPath];
+    NSString *prefix = [stdDir hasSuffix:@"/"] ? stdDir : [stdDir stringByAppendingString:@"/"];
+    return [stdPath hasPrefix:prefix];
 }
 
 static NSString *HaloShelfIndexPath(void) {
@@ -127,6 +154,14 @@ static BOOL HaloPathIsImage(NSString *path) {
 
 static NSImage *HaloGenerateThumbnail(NSString *path) {
     if (path.length == 0) return nil;
+    // lockFocus / NSWorkspace iconForFile 不是线程安全的，后台队列调用时切回主线程生成
+    if (![NSThread isMainThread]) {
+        __block NSImage *result = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            result = HaloGenerateThumbnail(path);
+        });
+        return result;
+    }
     @autoreleasepool {
         if (HaloPathIsImage(path)) {
             NSURL *url = [NSURL fileURLWithPath:path];
@@ -168,7 +203,8 @@ static NSImage *HaloGenerateThumbnail(NSString *path) {
                 }
             }
         }
-        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
+        // iconForFile 可能返回共享缓存图，copy 后再改尺寸，避免污染全局图标
+        NSImage *icon = [[[NSWorkspace sharedWorkspace] iconForFile:path] copy];
         icon.size = NSMakeSize(42.0, 42.0);
         return icon;
     }
@@ -205,7 +241,8 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         [[NSFileManager defaultManager] createDirectoryAtPath:stagingDir withIntermediateDirectories:YES attributes:nil error:nil];
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HHmmss";
-        NSString *name = [NSString stringWithFormat:@"图片_%@.png", [df stringFromDate:[NSDate date]]];
+        NSString *name = [NSString stringWithFormat:@"图片_%@_%@.png",
+                          [df stringFromDate:[NSDate date]], [[NSUUID UUID] UUIDString]];
         NSString *dest = [stagingDir stringByAppendingPathComponent:name];
         if ([imgData writeToFile:dest atomically:YES]) {
             [urls addObject:[NSURL fileURLWithPath:dest]];
@@ -975,7 +1012,8 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     // 1. 优先识别 iPhone「扫描文稿」回传的 PDF
     NSData *pdfData = [pboard dataForType:NSPasteboardTypePDF];
     if (pdfData.length > 0) {
-        NSString *dest = [stagingDir stringByAppendingPathComponent:[NSString stringWithFormat:@"iPhone扫描_%@.pdf", stamp]];
+        NSString *dest = [stagingDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"iPhone扫描_%@_%@.pdf", stamp, [[NSUUID UUID] UUIDString]]];
         if ([pdfData writeToFile:dest atomically:YES]) {
             [self.delegate shelfDidReceiveContinuityFile:dest isImage:NO];
             return YES;
@@ -993,7 +1031,8 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         }
     }
     if (pngData.length > 0) {
-        NSString *dest = [stagingDir stringByAppendingPathComponent:[NSString stringWithFormat:@"iPhone拍照_%@.png", stamp]];
+        NSString *dest = [stagingDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"iPhone拍照_%@_%@.png", stamp, [[NSUUID UUID] UUIDString]]];
         if ([pngData writeToFile:dest atomically:YES]) {
             [self.delegate shelfDidReceiveContinuityFile:dest isImage:YES];
             return YES;
@@ -1175,7 +1214,7 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 
 @implementation HaloNotchShelfController {
     BOOL _enabled;
-    BOOL _suppressed;
+    NSInteger _suppressCount;
     BOOL _shelfOpen;
     BOOL _openedByDrag;
     BOOL _draggingOut;
@@ -1238,40 +1277,49 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 - (void)onScreenChanged:(NSNotification *)note {
     if (!_enabled) return;
     [self repositionHotspot];
+    _hotspotPanel.ignoresMouseEvents = (_suppressCount > 0);
     if (_shelfOpen) [self closeShelfAnimated:NO];
 }
 
+/// 按 _enabled/_suppressCount 两标志统一推导热区面板状态，避免「抑制中启用、解除抑制后
+/// 面板从未 orderFront」之类的状态不一致；重复调用幂等。
+- (void)applyEnabledSuppressedState {
+    if (!_enabled) {
+        [_hotspotPanel orderOut:nil];
+        return;
+    }
+    [self ensurePanels];
+    [self repositionHotspot];
+    _hotspotPanel.ignoresMouseEvents = (_suppressCount > 0);
+    [_hotspotPanel orderFrontRegardless];
+}
+
 - (void)setEnabled:(BOOL)enabled {
-    if (_enabled == enabled) return;
     _enabled = enabled;
     if (enabled) {
-        [self ensurePanels];
-        [self repositionHotspot];
-        if (!_suppressed) {
-            [_hotspotPanel orderFrontRegardless];
-        }
+        [self applyEnabledSuppressedState];
         [self startCleanupTimer];
     } else {
         [self stopCleanupTimer];
         [self closeShelfAnimated:NO];
-        [_hotspotPanel orderOut:nil];
+        [self applyEnabledSuppressedState];
     }
 }
 
 - (void)setSuppressed:(BOOL)suppressed {
-    if (_suppressed == suppressed) return;
-    _suppressed = suppressed;
-    if (!_enabled) return;
     if (suppressed) {
-        _hotspotPanel.ignoresMouseEvents = YES;
-        if (_shelfOpen) [self closeShelfAnimated:NO];
-    } else {
-        _hotspotPanel.ignoresMouseEvents = NO;
+        _suppressCount++;
+    } else if (_suppressCount > 0) {
+        _suppressCount--;
     }
+    if (_suppressCount > 0 && _shelfOpen) [self closeShelfAnimated:NO];
+    [self applyEnabledSuppressedState];
 }
 
 - (void)stop {
     _enabled = NO;
+    _suppressCount = 0;
+    _hotspotPanel.ignoresMouseEvents = NO;
     [self stopCleanupTimer];
     [self removeDismissMonitors];
     [_dragCloseTimer invalidate];
@@ -1402,7 +1450,7 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 }
 
 - (void)openShelfByDrag:(BOOL)byDrag {
-    if (!_enabled || _suppressed) return;
+    if (!_enabled || _suppressCount > 0) return;
     [self ensurePanels];
     [_dragCloseTimer invalidate];
     _dragCloseTimer = nil;
@@ -1573,8 +1621,13 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         NSString *path = d[@"path"];
         NSTimeInterval addedAt = [d[@"added_at"] doubleValue];
         if (![itemId isKindOfClass:[NSString class]] || ![path isKindOfClass:[NSString class]]) continue;
+        NSString *itemDir = [path stringByDeletingLastPathComponent];
+        if (!HaloIsSafeShelfItemDir(itemDir)) {
+            dirty = YES;
+            continue;
+        }
         if (![fm fileExistsAtPath:path] || (now - addedAt) > kKeepSecs) {
-            [fm removeItemAtPath:[path stringByDeletingLastPathComponent] error:nil];
+            [fm removeItemAtPath:itemDir error:nil];
             dirty = YES;
             continue;
         }
@@ -1617,7 +1670,10 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     [_items enumerateObjectsUsingBlock:^(HaloShelfItem *it, NSUInteger idx, BOOL *stop) {
         (void)stop;
         if (![fm fileExistsAtPath:it.path] || (now - it.addedAt) > kKeepSecs) {
-            [fm removeItemAtPath:[it.path stringByDeletingLastPathComponent] error:nil];
+            NSString *itemDir = [it.path stringByDeletingLastPathComponent];
+            if (HaloIsSafeShelfItemDir(itemDir)) {
+                [fm removeItemAtPath:itemDir error:nil];
+            }
             [toRemove addIndex:idx];
         }
     }];
@@ -1633,7 +1689,7 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     }
 
     // 顺手清理 _incoming 中超过 1 小时的孤立临时图（如 AirDrop 取消残留）
-    NSString *incomingDir = [HaloShelfRootDir() stringByAppendingPathComponent:@"_incoming"];
+    NSString *incomingDir = HaloShelfIncomingDir();
     NSArray<NSString *> *incFiles = [fm contentsOfDirectoryAtPath:incomingDir error:nil];
     for (NSString *fname in incFiles) {
         NSString *fp = [incomingDir stringByAppendingPathComponent:fname];
@@ -1653,12 +1709,12 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         NSMutableArray<HaloShelfItem *> *added = [NSMutableArray array];
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
 
-        NSString *incomingDir = [root stringByAppendingPathComponent:@"_incoming"];
+        NSString *incomingDir = HaloShelfIncomingDir();
         for (NSURL *src in urls) {
             if (!src.isFileURL || src.path.length == 0) continue;
-            BOOL fromIncoming = [src.path hasPrefix:incomingDir];
+            BOOL fromIncoming = HaloIsPathStrictlyUnderDir(src.path, incomingDir);
             // 避免把已经在暂存架里的文件重复再存一份（内存图落地 _incoming 除外）
-            if ([src.path hasPrefix:root] && !fromIncoming) continue;
+            if (HaloIsPathStrictlyUnderDir(src.path, root) && !fromIncoming) continue;
 
             NSString *uid = [[NSUUID UUID] UUIDString];
             NSString *itemDir = [root stringByAppendingPathComponent:uid];
@@ -1808,7 +1864,9 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     }
     if (pngData.length == 0) return;
 
-    NSString *tmpPath = [cloudDir stringByAppendingPathComponent:@".latest_album.tmp"];
+    // 临时名带 UUID，避免并发同步互相覆盖同一临时文件
+    NSString *tmpPath = [cloudDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".latest_album_%@.tmp", [[NSUUID UUID] UUIDString]]];
     NSString *dstPath = [cloudDir stringByAppendingPathComponent:@"最新截图.png"];
     if ([pngData writeToFile:tmpPath atomically:YES]) {
         [fm removeItemAtPath:dstPath error:nil];
@@ -1830,11 +1888,13 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
         listTask.arguments = @[@"list"];
         NSPipe *pipe = [NSPipe pipe];
         listTask.standardOutput = pipe;
-        listTask.standardError = [NSPipe pipe];
+        // stderr 无人读取时管道填满会阻塞子进程，直接丢弃
+        listTask.standardError = [NSFileHandle fileHandleWithNullDevice];
         NSString *matchedShortcut = nil;
         if ([listTask launchAndReturnError:nil]) {
-            [listTask waitUntilExit];
+            // 必须先读到 EOF 再 waitUntilExit：输出超过管道缓冲时先 wait 会死锁
             NSData *outData = [[pipe fileHandleForReading] readDataToEndOfFile];
+            [listTask waitUntilExit];
             NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] ?: @"";
             NSArray<NSString *> *lines = [outStr componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
             NSArray<NSString *> *candidates = @[@"发到共享相簿", @"Halo发到共享相簿", @"Halo共享相簿"];
@@ -1968,7 +2028,10 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
     NSFileManager *fm = [NSFileManager defaultManager];
     for (HaloShelfItem *it in _items) {
         if (it.path.length > 0) {
-            [fm removeItemAtPath:[it.path stringByDeletingLastPathComponent] error:nil];
+            NSString *itemDir = [it.path stringByDeletingLastPathComponent];
+            if (HaloIsSafeShelfItemDir(itemDir)) {
+                [fm removeItemAtPath:itemDir error:nil];
+            }
         }
     }
     [_items removeAllObjects];
@@ -2017,8 +2080,12 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
                 NSPasteboard *pb = [NSPasteboard generalPasteboard];
                 [pb clearContents];
                 [pb setString:recognized forType:NSPasteboardTypeString];
-                NSString *preview = recognized.length > 40 ? [[recognized substringToIndex:40] stringByAppendingString:@"…"] : recognized;
-                halo_native_notify("已识别并复制文字", preview.UTF8String);
+                NSString *preview = recognized;
+                if (recognized.length > 40) {
+                    NSRange range = [recognized rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 40)];
+                    preview = [[recognized substringWithRange:range] stringByAppendingString:@"…"];
+                }
+                halo_native_notify("已识别并复制文字", preview.UTF8String ?: "");
             } else {
                 halo_native_notify("未识别到文字", "所选图片内没有清晰文本");
             }
@@ -2066,7 +2133,10 @@ static NSArray<NSURL *> *HaloExtractFileURLsFromPasteboard(NSPasteboard *pb) {
 
     HaloShelfItem *it = _items[idx];
     if (it.path.length > 0) {
-        [[NSFileManager defaultManager] removeItemAtPath:[it.path stringByDeletingLastPathComponent] error:nil];
+        NSString *itemDir = [it.path stringByDeletingLastPathComponent];
+        if (HaloIsSafeShelfItemDir(itemDir)) {
+            [[NSFileManager defaultManager] removeItemAtPath:itemDir error:nil];
+        }
     }
     [_items removeObjectAtIndex:idx];
     [self savePersistedItems];
@@ -2223,42 +2293,51 @@ void halo_notch_shelf_stop(void) {
 
 void halo_airdrop_file(const char *path_utf8) {
     if (!path_utf8 || path_utf8[0] == '\0') return;
-    NSString *path = [NSString stringWithUTF8String:path_utf8];
-    dispatch_block_t work = ^{
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
-        [[HaloNotchShelfController shared] sendViaAirDrop:@[[NSURL fileURLWithPath:path]]];
-    };
-    if ([NSThread isMainThread]) {
-        work();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:path_utf8];
+        if (path.length == 0) return;
+        dispatch_block_t work = ^{
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+            [[HaloNotchShelfController shared] sendViaAirDrop:@[[NSURL fileURLWithPath:path]]];
+        };
+        if ([NSThread isMainThread]) {
+            work();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
+        }
     }
 }
 
 void halo_share_to_album_file(const char *path_utf8) {
     if (!path_utf8 || path_utf8[0] == '\0') return;
-    NSString *path = [NSString stringWithUTF8String:path_utf8];
-    dispatch_block_t work = ^{
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
-        BOOL isTempIncoming = [path containsString:@"/notch-shelf/_incoming/"];
-        [[HaloNotchShelfController shared] sendToSharedAlbumAtPath:path deleteAfter:isTempIncoming];
-    };
-    if ([NSThread isMainThread]) {
-        work();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:path_utf8];
+        if (path.length == 0) return;
+        dispatch_block_t work = ^{
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+            BOOL isTempIncoming = HaloIsPathStrictlyUnderDir(path, HaloShelfIncomingDir());
+            [[HaloNotchShelfController shared] sendToSharedAlbumAtPath:path deleteAfter:isTempIncoming];
+        };
+        if ([NSThread isMainThread]) {
+            work();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
+        }
     }
 }
 
 void halo_notch_shelf_stage_file(const char *path_utf8, bool move_file) {
     if (!path_utf8 || path_utf8[0] == '\0') return;
-    NSString *path = [NSString stringWithUTF8String:path_utf8];
-    dispatch_block_t work = ^{
-        [[HaloNotchShelfController shared] stageFileQuietlyAtPath:path moveFile:(move_file ? YES : NO)];
-    };
-    if ([NSThread isMainThread]) {
-        work();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:path_utf8];
+        if (path.length == 0) return;
+        dispatch_block_t work = ^{
+            [[HaloNotchShelfController shared] stageFileQuietlyAtPath:path moveFile:(move_file ? YES : NO)];
+        };
+        if ([NSThread isMainThread]) {
+            work();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
+        }
     }
 }

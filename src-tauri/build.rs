@@ -45,18 +45,20 @@ fn main() {
             .flag("-Wno-nullability-completeness")
             .compile("halo_snap");
         println!("cargo:rustc-link-lib=framework=CoreServices");
+        println!("cargo:rustc-link-lib=framework=Security");
 
         // 截图与划词 AI 浮条（微信样式原生截图 + 仿 ima 划词 + Gemini 纯后台悬浮回答小窗）。
+        // 与其余原生库统一使用 13.0 deployment target，并通过弱链接 ScreenCaptureKit + 运行时 @available(macOS 14.0, *) 保护兼容 macOS 13。
         println!("cargo:rerun-if-changed=native/capture");
         cc::Build::new()
             .file("native/capture/halo_screenshot.m")
             .file("native/capture/halo_selection_bar.m")
             .file("native/capture/halo_ai_popup.m")
             .flag("-fobjc-arc")
-            .flag("-mmacosx-version-min=14.0")
+            .flag("-mmacosx-version-min=13.0")
             .flag("-Wno-nullability-completeness")
             .compile("halo_capture");
-        println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
         println!("cargo:rustc-link-lib=framework=QuartzCore");
         println!("cargo:rustc-link-lib=framework=ImageIO");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");

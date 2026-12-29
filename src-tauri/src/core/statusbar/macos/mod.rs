@@ -189,7 +189,10 @@ pub fn cache_system_accent() {
 pub fn menu_bar_dark() -> Option<bool> {
     unsafe {
         let key = cf::cfstr("AppleInterfaceTheme")?;
-        let domain = cf::cfstr("GlobalPreferences")?;
+        let Some(domain) = cf::cfstr(".GlobalPreferences") else {
+            cf::release(key);
+            return None;
+        };
         let value = cf::CFPreferencesCopyAppValue(key, domain);
         let theme = cf::string(value);
         if !value.is_null() {
@@ -197,7 +200,7 @@ pub fn menu_bar_dark() -> Option<bool> {
         }
         cf::release(key);
         cf::release(domain);
-        // 键不存在 = 浅色（macOS 默认外观不写这个键）。
-        Some(theme?.eq_ignore_ascii_case("Dark"))
+        // 键不存在 = 浅色（macOS 默认外观不写这个键），不是「读不到」。
+        Some(theme.is_some_and(|t| t.eq_ignore_ascii_case("Dark")))
     }
 }

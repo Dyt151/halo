@@ -79,6 +79,8 @@ fn parse_eq(accelerator: &str, shortcut: &Shortcut) -> bool {
 pub struct HotkeyManager {
     app: AppHandle,
     registered: Arc<Mutex<Vec<String>>>,
+    /// 串行化重注册：并发 apply 会互相注销对方刚注册的组合。
+    apply_lock: Arc<Mutex<()>>,
 }
 
 impl HotkeyManager {
@@ -86,6 +88,7 @@ impl HotkeyManager {
         Self {
             app,
             registered: Arc::new(Mutex::new(Vec::new())),
+            apply_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -96,7 +99,13 @@ impl HotkeyManager {
         let failed: Vec<String> = results
             .iter()
             .filter(|r| !r.ok)
-            .map(|r| format!("{}（{}）", r.accelerator, r.message.clone().unwrap_or_default()))
+            .map(|r| {
+                format!(
+                    "{}（{}）",
+                    r.accelerator,
+                    r.message.clone().unwrap_or_default()
+                )
+            })
             .collect();
         if failed.is_empty() {
             Ok(())
@@ -114,6 +123,7 @@ impl HotkeyManager {
     /// 与 [`Self::register_all`] 的差别只有返回值：注册流程完全一致，
     /// 调用方（`apply_hotkeys` 命令）需要知道是哪个槽位、为什么失败。
     pub fn apply_with_report(&self, config: &Config) -> Vec<HotkeySlotResult> {
+        let _apply_guard = self.apply_lock.lock_ok();
         if let Err(e) = self.unregister_all() {
             tracing::warn!("unregister all hotkeys failed: {e}");
         }
@@ -129,6 +139,10 @@ impl HotkeyManager {
         ] {
             let accelerator = accelerator.trim();
             if accelerator.is_empty() {
+                continue;
+            }
+            // 堆栈关着就不要全局抢占 stack_paste 组合（resolve_action 也已按此拦截）。
+            if slot == "stack_paste" && !config.stack_enabled {
                 continue;
             }
             match self.app.global_shortcut().register(accelerator) {

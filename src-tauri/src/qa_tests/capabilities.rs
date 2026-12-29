@@ -4,12 +4,30 @@ use crate::modules::capabilities::{Capability, CapabilityGate};
 
 #[test]
 fn parse_known_capabilities() {
-    assert_eq!(Capability::parse("clipboard:read"), Some(Capability::ClipboardRead));
-    assert_eq!(Capability::parse("clipboard:write"), Some(Capability::ClipboardWrite));
-    assert_eq!(Capability::parse("fs:read:module"), Some(Capability::FsReadModule));
-    assert_eq!(Capability::parse("fs:read:user"), Some(Capability::FsReadUser));
-    assert_eq!(Capability::parse("fs:write:user"), Some(Capability::FsWriteUser));
-    assert_eq!(Capability::parse("network:webdav"), Some(Capability::Network));
+    assert_eq!(
+        Capability::parse("clipboard:read"),
+        Some(Capability::ClipboardRead)
+    );
+    assert_eq!(
+        Capability::parse("clipboard:write"),
+        Some(Capability::ClipboardWrite)
+    );
+    assert_eq!(
+        Capability::parse("fs:read:module"),
+        Some(Capability::FsReadModule)
+    );
+    assert_eq!(
+        Capability::parse("fs:read:user"),
+        Some(Capability::FsReadUser)
+    );
+    assert_eq!(
+        Capability::parse("fs:write:user"),
+        Some(Capability::FsWriteUser)
+    );
+    assert_eq!(
+        Capability::parse("network:webdav"),
+        Some(Capability::Network)
+    );
     // 别名也接受。
     assert_eq!(Capability::parse("network"), Some(Capability::Network));
 }
@@ -37,10 +55,22 @@ fn id_roundtrip() {
 
 #[test]
 fn required_for_method_mapping() {
-    assert_eq!(Capability::required_for_method("clipboard.read"), Some(Capability::ClipboardRead));
-    assert_eq!(Capability::required_for_method("clipboard.write"), Some(Capability::ClipboardWrite));
-    assert_eq!(Capability::required_for_method("network.request"), Some(Capability::Network));
-    assert_eq!(Capability::required_for_method("fs.read"), Some(Capability::FsReadModule));
+    assert_eq!(
+        Capability::required_for_method("clipboard.read"),
+        Some(Capability::ClipboardRead)
+    );
+    assert_eq!(
+        Capability::required_for_method("clipboard.write"),
+        Some(Capability::ClipboardWrite)
+    );
+    assert_eq!(
+        Capability::required_for_method("network.request"),
+        Some(Capability::Network)
+    );
+    assert_eq!(
+        Capability::required_for_method("fs.read"),
+        Some(Capability::FsReadModule)
+    );
     assert_eq!(Capability::required_for_method("unknown.method"), None);
 }
 
@@ -49,7 +79,10 @@ fn gate_grants_and_checks() {
     let gate = CapabilityGate::new();
     assert!(!gate.check("m", Capability::ClipboardRead));
 
-    gate.grant("m", &[Capability::ClipboardRead, Capability::ClipboardWrite]);
+    gate.grant(
+        "m",
+        &[Capability::ClipboardRead, Capability::ClipboardWrite],
+    );
     assert!(gate.check("m", Capability::ClipboardRead));
     assert!(gate.check("m", Capability::ClipboardWrite));
     assert!(!gate.check("m", Capability::Network));

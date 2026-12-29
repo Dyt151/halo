@@ -3,35 +3,31 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use super::*;
 use super::float::apply_panel_layout;
-
+use super::*;
 
 /// 按需懒创建剪贴板面板 WebView（冷启动零 WebKit 进程，大幅压低常驻内存）。
 fn ensure_panel_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(existing) = app.get_webview_window("panel") {
         return Some(existing);
     }
-    let builder = tauri::WebviewWindowBuilder::new(
-        app,
-        "panel",
-        tauri::WebviewUrl::App("index.html".into()),
-    )
-    .title("Halo 面板")
-    .inner_size(900.0, 220.0)
-    .min_inner_size(320.0, 220.0)
-    .resizable(false)
-    .maximizable(false)
-    .fullscreen(false)
-    .decorations(false)
-    .transparent(true)
-    .background_color(tauri::window::Color(0, 0, 0, 0))
-    .shadow(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .accept_first_mouse(true)
-    .visible(false)
-    .visible_on_all_workspaces(true);
+    let builder =
+        tauri::WebviewWindowBuilder::new(app, "panel", tauri::WebviewUrl::App("index.html".into()))
+            .title("Halo 面板")
+            .inner_size(900.0, 220.0)
+            .min_inner_size(320.0, 220.0)
+            .resizable(false)
+            .maximizable(false)
+            .fullscreen(false)
+            .decorations(false)
+            .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
+            .shadow(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .accept_first_mouse(true)
+            .visible(false)
+            .visible_on_all_workspaces(true);
     let panel = match builder.build() {
         Ok(w) => w,
         Err(e) => {
@@ -247,26 +243,26 @@ pub fn prepare_panel_host(window: &WebviewWindow) {
             initWithContentRect: CGRect::ZERO,
             styleMask: STYLE_NONACTIVATING_PANEL,
             backing: BACKING_BUFFERED,
-            defer: false
+            defer: objc2::runtime::Bool::NO
         ];
         if host.is_null() {
             return;
         }
         let _: () = msg_send![host, setLevel: 25isize];
-        let _: () = msg_send![host, setOpaque: false];
+        let _: () = msg_send![host, setOpaque: objc2::runtime::Bool::NO];
         let clear: *mut AnyObject = msg_send![objc2::class!(NSColor), clearColor];
         let _: () = msg_send![host, setBackgroundColor: clear];
-        let _: () = msg_send![host, setHasShadow: false];
+        let _: () = msg_send![host, setHasShadow: objc2::runtime::Bool::NO];
         let _: () = msg_send![
             host,
             setCollectionBehavior: BEHAVIOR_CAN_JOIN_ALL_SPACES | BEHAVIOR_FULL_SCREEN_AUXILIARY
         ];
-        let _: () = msg_send![host, setHidesOnDeactivate: false];
+        let _: () = msg_send![host, setHidesOnDeactivate: objc2::runtime::Bool::NO];
         // 宿主只是 Space 锚点，鼠标一律穿透给下面的面板/其他 App。
-        let _: () = msg_send![host, setIgnoresMouseEvents: true];
-        let _: () = msg_send![host, setReleasedWhenClosed: false];
-        let _: () = msg_send![host, setBecomesKeyOnlyIfNeeded: false];
-        let _: () = msg_send![host, setFloatingPanel: true];
+        let _: () = msg_send![host, setIgnoresMouseEvents: objc2::runtime::Bool::YES];
+        let _: () = msg_send![host, setReleasedWhenClosed: objc2::runtime::Bool::NO];
+        let _: () = msg_send![host, setBecomesKeyOnlyIfNeeded: objc2::runtime::Bool::NO];
+        let _: () = msg_send![host, setFloatingPanel: objc2::runtime::Bool::YES];
         let _: () = msg_send![host, addChildWindow: panel, ordered: WINDOW_ABOVE];
         *panel_hosts().lock_ok().entry(label).or_insert(0) = host as usize;
     }
@@ -300,7 +296,7 @@ pub fn reveal_panel_host(window: &WebviewWindow) {
         // 挂回子窗口会把层级压到宿主的 floating 层级，补回状态栏层级，
         // 保证仍能盖过其它 App 的浮动面板（与 set_window_level 的取值一致）。
         let _: () = msg_send![panel, setLevel: 25isize];
-        let _: () = msg_send![host, setFrame: frame, display: false];
+        let _: () = msg_send![host, setFrame: frame, display: objc2::runtime::Bool::NO];
         let _: () = msg_send![host, orderFrontRegardless];
     }
 }

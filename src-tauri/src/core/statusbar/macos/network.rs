@@ -233,7 +233,8 @@ const RSSI_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// (关联标识, 上次有效 dBm, 记录时刻)。正版还会用链路质量事件填这个缓存，
 /// Halo 不订阅 CoreWLAN 事件，所以只由读数本身填充。
-static RSSI_HOLD_STATE: OnceLock<Mutex<Option<(String, i32, std::time::Instant)>>> = OnceLock::new();
+static RSSI_HOLD_STATE: OnceLock<Mutex<Option<(String, i32, std::time::Instant)>>> =
+    OnceLock::new();
 
 fn rssi_hold() -> std::sync::MutexGuard<'static, Option<(String, i32, std::time::Instant)>> {
     RSSI_HOLD_STATE.get_or_init(|| Mutex::new(None)).lock_ok()
@@ -260,7 +261,8 @@ fn bridge_rssi(
     let reusable = match slot.as_ref() {
         Some((held, value, since))
             if held == association
-                && now.checked_duration_since(*since)
+                && now
+                    .checked_duration_since(*since)
                     .is_some_and(|age| age < RSSI_HOLD) =>
         {
             Some(*value)
@@ -314,7 +316,11 @@ pub fn state() -> NetworkState {
         };
 
         // 关联标识：接口 + SSID（两处读数都用它当键，未授权时 SSID 为空也一致）。
-        let association = format!("{}|{}", interface.as_deref().unwrap_or(""), ssid.as_deref().unwrap_or(""));
+        let association = format!(
+            "{}|{}",
+            interface.as_deref().unwrap_or(""),
+            ssid.as_deref().unwrap_or("")
+        );
         let held_rssi = associated_rssi(rssi, connected, &association);
 
         NetworkState {
@@ -495,7 +501,9 @@ unsafe fn dict_field_strings(dict: cf::CFTypeRef, field: &str) -> Vec<String> {
         }
         return out;
     }
-    cf::string(value).map(|single| vec![single]).unwrap_or_default()
+    cf::string(value)
+        .map(|single| vec![single])
+        .unwrap_or_default()
 }
 
 /// 一个网络服务的地址配置（正版 `NetworkServiceConfiguration` 里我们显示的那几项）。
@@ -525,10 +533,21 @@ unsafe fn select_service(snapshot: &[(String, cf::CFTypeRef)], interface: &str) 
         .into_iter()
         .filter(|id| {
             let base = format!("{SERVICE_PREFIX}{id}");
-            let device = dict_field_string(store_dict(snapshot, &format!("{base}/Interface")), "DeviceName");
-            let v4 = dict_field_string(store_dict(snapshot, &format!("{base}/IPv4")), "InterfaceName");
-            let v6 = dict_field_string(store_dict(snapshot, &format!("{base}/IPv6")), "InterfaceName");
-            [device, v4, v6].iter().any(|name| name.as_deref() == Some(interface))
+            let device = dict_field_string(
+                store_dict(snapshot, &format!("{base}/Interface")),
+                "DeviceName",
+            );
+            let v4 = dict_field_string(
+                store_dict(snapshot, &format!("{base}/IPv4")),
+                "InterfaceName",
+            );
+            let v6 = dict_field_string(
+                store_dict(snapshot, &format!("{base}/IPv6")),
+                "InterfaceName",
+            );
+            [device, v4, v6]
+                .iter()
+                .any(|name| name.as_deref() == Some(interface))
         })
         .collect();
     if candidates.len() == 1 {
@@ -617,7 +636,10 @@ unsafe fn connection_details(
     details.rssi = normalized_measurement(msg_send![iface, rssiValue]);
     details.phy_mode = display_phy(msg_send![iface, activePHYMode]);
     let rate: f64 = msg_send![iface, transmitRate];
-    details.transmit_rate = rate.is_finite().then_some(rate).filter(|value| *value > 0.0);
+    details.transmit_rate = rate
+        .is_finite()
+        .then_some(rate)
+        .filter(|value| *value > 0.0);
     details.security = security_kind(msg_send![iface, security]);
     details.interface_name = objc_optional_string(msg_send![iface, interfaceName]);
     if !actual_network.is_null() {
@@ -643,13 +665,45 @@ fn preferred_networks(interface: &str) -> Vec<String> {
     let interface = interface.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let output = std::process::Command::new("/usr/sbin/networksetup")
-            .args(["-listpreferredwirelessnetworks", &interface])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default();
+        // 并发排空 stdout 再轮询退出：避免首选网络列表撑满管道缓冲（16-64KB）导致子进程阻塞死锁；
+        // 超时后强杀子进程并回收，杜绝僵尸进程堆积。
+        let output = (|| {
+            let mut child = std::process::Command::new("/usr/sbin/networksetup")
+                .args(["-listpreferredwirelessnetworks", &interface])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut stdout = child.stdout.take()?;
+            let reader = std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let buf = reader.join().ok()?;
+                        if !status.success() {
+                            return None;
+                        }
+                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        return None;
+                    }
+                }
+            }
+        })()
+        .unwrap_or_default();
         let _ = tx.send(parse_preferred_output(&output));
     });
     rx.recv_timeout(std::time::Duration::from_secs(3))
@@ -787,7 +841,13 @@ pub fn set_power(on: bool) -> Result<(), String> {
         if ok.as_bool() {
             return Ok(());
         }
-        let description = ns_string(error);
+        // NSError 不是 NSString：必须先取 localizedDescription，直接发 UTF8String 会崩。
+        let description = if error.is_null() {
+            None
+        } else {
+            let desc: *mut AnyObject = msg_send![error, localizedDescription];
+            ns_string(desc)
+        };
         Err(description.unwrap_or_else(|| "切换 Wi-Fi 失败".to_string()))
     }
 }
@@ -906,7 +966,13 @@ mod tests {
         let mut slot = None;
         assert_eq!(bridge_rssi(-58, true, "en0|Home", t0, &mut slot), Some(-58));
         assert_eq!(
-            bridge_rssi(0, true, "en0|Home", t0 + std::time::Duration::from_secs(10), &mut slot),
+            bridge_rssi(
+                0,
+                true,
+                "en0|Home",
+                t0 + std::time::Duration::from_secs(10),
+                &mut slot
+            ),
             Some(-58)
         );
         // 沿用不续期：第一次有效读数起算满 30 秒后就当读不到。

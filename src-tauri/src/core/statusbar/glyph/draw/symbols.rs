@@ -339,4 +339,3 @@ pub(super) fn draw_footer(ctx: &CGContext, palette: &Palette, style: VolumeStyle
         }
     }
 }
-

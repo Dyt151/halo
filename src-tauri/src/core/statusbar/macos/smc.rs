@@ -226,19 +226,19 @@ fn le_u32(bytes: &[u8; BUFFER], at: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts, decode, plausible, Sensor, TYPE_FPE2, TYPE_FLT, TYPE_SI16, TYPE_SP78};
+    use super::{accepts, decode, plausible, Sensor, TYPE_FLT, TYPE_FPE2, TYPE_SI16, TYPE_SP78};
 
     fn buffer(payload: &[u8]) -> [u8; super::BUFFER] {
         let mut out = [0u8; super::BUFFER];
-        out[super::PAYLOAD_OFFSET..super::PAYLOAD_OFFSET + payload.len()]
-            .copy_from_slice(payload);
+        out[super::PAYLOAD_OFFSET..super::PAYLOAD_OFFSET + payload.len()].copy_from_slice(payload);
         out
     }
 
     #[test]
     fn flt_decodes_little_endian_float() {
         let mut raw = [0u8; super::BUFFER];
-        raw[super::PAYLOAD_OFFSET..super::PAYLOAD_OFFSET + 4].copy_from_slice(&11.75f32.to_le_bytes());
+        raw[super::PAYLOAD_OFFSET..super::PAYLOAD_OFFSET + 4]
+            .copy_from_slice(&11.75f32.to_le_bytes());
         assert_eq!(decode(TYPE_FLT, &raw), Some(11.75));
     }
 

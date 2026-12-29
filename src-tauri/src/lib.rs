@@ -67,7 +67,10 @@ fn handle_shortcut(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
                 .unwrap_or(0);
             let prev = LAST_SHOT_HOTKEY_MS.load(Ordering::Relaxed);
             if now_ms.saturating_sub(prev) < 350 {
-                tracing::debug!(delta_ms = now_ms.saturating_sub(prev), "忽略 350ms 内重复截图热键事件");
+                tracing::debug!(
+                    delta_ms = now_ms.saturating_sub(prev),
+                    "忽略 350ms 内重复截图热键事件"
+                );
                 return;
             }
             LAST_SHOT_HOTKEY_MS.store(now_ms, Ordering::Relaxed);
@@ -507,7 +510,10 @@ pub fn run() {
             crate::core::snap::init_host(app_handle.clone());
             crate::core::snap::apply_config(cfg.snap_island_enabled, cfg.snap_gap);
             crate::core::snap::apply_notch_shelf(cfg.notch_shelf_enabled);
-            crate::core::snap::apply_selection_bar(cfg.selection_bar_enabled, &cfg.selection_ai_target);
+            crate::core::snap::apply_selection_bar(
+                cfg.selection_bar_enabled,
+                &cfg.selection_ai_target,
+            );
 
             // 把配置与运行态写入 `~/.halo/settings-bridge.json`，供「系统设置 → Halo」实时读取；
             // 同时同步最近图片/文件剪贴索引到 `~/.halo/recent-media.json`，并启动 iCloud 跨设备双向联动。
@@ -521,10 +527,13 @@ pub fn run() {
         .on_window_event(|window, event| {
             let label = window.label();
             match event {
-                // 贴图窗口真实关闭释放内存；其余常驻窗口关闭 = 隐藏到后台。
+                // 贴图窗口真实关闭释放内存；其余常驻窗口关闭 = 隐藏到后台（traypanel 需走 hide_tray_panel 停止前端轮询）。
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if label.starts_with(crate::window::PIN_WINDOW_PREFIX) {
                         crate::window::remove_pin_payload(label);
+                    } else if label == "traypanel" {
+                        api.prevent_close();
+                        crate::window::hide_tray_panel(window.app_handle());
                     } else {
                         api.prevent_close();
                         let _ = window.hide();
@@ -561,31 +570,40 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Halo")
-        .run(|_app, _event| {
+        .run(|app, event| {
             #[cfg(target_os = "macos")]
-            match _event {
+            match event {
                 // 再点一次 App（Finder / Spotlight）也是入口之一：macOS 会先发
                 // reopen（对应 applicationShouldHandleReopen:），tao 自己不处理它，
                 // 不接就会变成「双击了图标，什么也没发生」。这里把主窗口请到前台。
                 tauri::RunEvent::Reopen { .. } => {
-                    crate::window::show_main_window(_app);
+                    crate::window::show_main_window(app);
                 }
                 // Finder Sync 扩展与系统设置 Halo.prefPane 通过 `halo-finder://` 投递动作与配置。
                 tauri::RunEvent::Opened { urls } => {
                     for url in urls {
-                        crate::core::services::handle_url(_app, url.as_str());
+                        crate::core::services::handle_url(app, url.as_str());
                     }
                 }
                 // 菜单栏常驻应用在没有打开任何 WebView 或最后一张贴图关闭时绝不自动退出，
-                // 只有显式 app.exit(0)（code.is_some()）才退出。
+                // 只有显式 app.exit(0)（code.is_some()）才退出（菜单 ⌘Q 亦改为显式 app.exit(0)）。
                 tauri::RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
                     api.prevent_exit();
                 }
                 tauri::RunEvent::Exit => {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.modules.stop_all();
+                    }
                     crate::core::icloud::stop();
                     crate::core::snap::stop();
                 }
                 _ => {}
+            }
+            #[cfg(not(target_os = "macos"))]
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.modules.stop_all();
+                }
             }
         });
 }

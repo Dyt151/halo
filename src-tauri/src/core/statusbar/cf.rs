@@ -47,7 +47,6 @@ extern "C" {
     pub fn CFArrayGetValueAtIndex(arr: CFTypeRef, idx: isize) -> CFTypeRef;
     pub fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
 
-    /// 传 NULL 回调即等价于 `kCFTypeDictionary{Key,Value}CallBacks`（Apple 文档明确允许）。
     pub fn CFDictionaryCreate(
         alloc: CFTypeRef,
         keys: *const CFTypeRef,
@@ -59,6 +58,11 @@ extern "C" {
 
     /// 用户偏好读取（线程安全，不需要主线程）；调用方负责释放返回值。
     pub fn CFPreferencesCopyAppValue(key: CFTypeRef, domain: CFTypeRef) -> CFTypeRef;
+
+    /// CFType 字典回调：retain/release + 内容判等。传 NULL 表示不 retain 且按裸指针判等，
+    /// 调用方释放自己的引用后字典里的 key/value 会悬空，必须用这组回调。
+    pub static kCFTypeDictionaryKeyCallBacks: c_void;
+    pub static kCFTypeDictionaryValueCallBacks: c_void;
 }
 
 /// 创建并持有一个 CFString（调用方负责 `release`）。
@@ -83,8 +87,8 @@ pub unsafe fn dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Option<CFTypeRef> {
         keys.as_ptr(),
         values.as_ptr(),
         pairs.len() as isize,
-        std::ptr::null(),
-        std::ptr::null(),
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks,
     );
     (!d.is_null()).then_some(d)
 }

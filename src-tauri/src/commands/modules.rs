@@ -30,11 +30,10 @@ pub async fn install_module(
         return Err(AppError::new(4001, "请选择模块目录"));
     }
     let modules = state.modules.clone();
-    let manifest = tauri::async_runtime::spawn_blocking(move || {
-        modules.install(std::path::Path::new(&path))
-    })
-    .await
-    .map_err(|e| AppError::with_details(4002, "安装模块意外终止", e.to_string()))??;
+    let manifest =
+        tauri::async_runtime::spawn_blocking(move || modules.install(std::path::Path::new(&path)))
+            .await
+            .map_err(|e| AppError::with_details(4002, "安装模块意外终止", e.to_string()))??;
     let _ = state.app.emit(crate::events::MODULE_CHANGED, &manifest.id);
     Ok(manifest)
 }
@@ -76,7 +75,9 @@ pub async fn invoke_module(
 }
 
 #[tauri::command]
-pub fn list_module_contributions(state: State<'_, AppState>) -> CommandResult<Vec<ContributionEntry>> {
+pub fn list_module_contributions(
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<ContributionEntry>> {
     state.modules.list_contributions()
 }
 

@@ -27,12 +27,18 @@ export default function ClipDetail({
   onPinToScreen?: () => void;
   onPaste: () => void;
 }) {
+  const isEncrypted =
+    (clip.content.kind === "text" || clip.content.kind === "html") &&
+    clip.content.value.startsWith("halo-enc:v1:");
   const html = useMemo(
-    () => (clip.content.kind === "text" && clip.content_type === "html" ? sanitizeHtml(clip.content.value) : ""),
-    [clip],
+    () => (clip.content.kind === "html" && !isEncrypted ? sanitizeHtml(clip.content.value) : ""),
+    [clip, isEncrypted],
   );
-  const rawText = clip.content.kind === "text" ? clip.content.value : clip.preview;
-  const text = rawText.startsWith("halo-enc:v1:")
+  const rawText =
+    clip.content.kind === "text" || clip.content.kind === "html"
+      ? clip.content.value
+      : clip.preview;
+  const text = isEncrypted
     ? "该条目已在本地加密存储，点击下方「复制」或「回贴」时自动解密。"
     : rawText;
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -150,7 +156,10 @@ export default function ClipDetail({
             内容来自剪贴板，已按白名单过滤脚本与外部资源
           </span>
           <div className="ml-auto flex items-center gap-[8px]">
-            {(clip.content.kind === "image" || clip.content.kind === "text") && onPinToScreen && (
+            {(clip.content.kind === "image" ||
+              clip.content.kind === "text" ||
+              clip.content.kind === "html") &&
+              onPinToScreen && (
               <Btn size="sm" onClick={onPinToScreen}>
                 贴到屏幕
               </Btn>

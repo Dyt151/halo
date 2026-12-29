@@ -185,11 +185,18 @@ impl ConfigService {
                 if let Some(mut cloud_cfg) = crate::core::icloud::load_vault_config() {
                     cloud_cfg.migrate();
                     let _ = persist_config(&conn, &cloud_cfg);
+                    // 云端恢复的配置是用户现行设置，一次性迁移不该再改它：落标记。
+                    let _ = set_marker(&conn, MIGRATION_MARKER_KEY);
+                    let _ = set_marker(&conn, STATUSBAR_NETWORK_MARKER_KEY);
                     tracing::info!("本地配置为空，已自动从 iCloud 散件库恢复用户配置");
                     return Ok(cloud_cfg);
                 }
                 let mut config = Config::default();
                 config.migrate();
+                // 新装即落迁移标记：否则用户日后主动选旧默认值（Control+C / ignore），
+                // 下次启动会被一次性迁移当成旧配置改掉。
+                set_marker(&conn, MIGRATION_MARKER_KEY)?;
+                set_marker(&conn, STATUSBAR_NETWORK_MARKER_KEY)?;
                 Ok(config)
             }
         }

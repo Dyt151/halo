@@ -1,9 +1,7 @@
 //! 菜单栏下拉面板：贴着图标定位与焦点处理。
 
-use super::*;
 use super::panel::refresh_shadow;
-
-
+use super::*;
 
 /// 托盘图标的屏幕矩形（物理像素，来自 Tauri 的 `TrayIconEvent::Click`）。
 static TRAY_ICON_RECT: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
@@ -220,6 +218,9 @@ pub fn apply_tray_visibility(app: &AppHandle, visible: bool) {
 
 /// 前端按实际内容高度回报：记下来，可见时立即重排。
 pub fn resize_tray_panel(app: &AppHandle, height: f64) {
+    if !height.is_finite() {
+        return;
+    }
     let height = height.clamp(120.0, TRAY_PANEL_MAX_HEIGHT).round();
     TRAY_PANEL_HEIGHT.store(height as u64, Ordering::SeqCst);
     if let Some(panel) = app.get_webview_window("traypanel") {
@@ -232,4 +233,3 @@ pub fn resize_tray_panel(app: &AppHandle, height: f64) {
 /* ------------------------------------------------------------------ */
 /* 输入法切换 HUD                                                       */
 /* ------------------------------------------------------------------ */
-

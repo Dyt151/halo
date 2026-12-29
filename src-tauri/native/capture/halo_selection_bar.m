@@ -11,6 +11,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 extern void halo_native_pin_text(const char *text_utf8);
 extern void halo_native_notify(const char *title_utf8, const char *body_utf8);
@@ -73,8 +74,20 @@ static void HaloPostKey(CGKeyCode keyCode, CGEventFlags flags) {
     if (src) CFRelease(src);
 }
 
+// AX 调用是同步 IPC，目标 App 卡死时默认要等数秒；划词监听在主线程跑，
+// 不设超时会让浮条（乃至整个 Halo 界面）跟着目标 App 一起僵住。
+static void HaloAXApplyTimeout(AXUIElementRef el) {
+    if (el) AXUIElementSetMessagingTimeout(el, 0.5f);
+}
+
+// 盲发按键（⌘N/⌘V/回车/⌘C）只会落到当前前台 App，发送前必须确认前台未变。
+static BOOL HaloFrontmostIsPID(pid_t pid) {
+    return pid > 0 && [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier == pid;
+}
+
 static NSString *HaloAXStringAttr(AXUIElementRef el, CFStringRef attr) {
     if (!el) return nil;
+    HaloAXApplyTimeout(el);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) return nil;
     NSString *res = nil;
@@ -87,6 +100,7 @@ static NSString *HaloAXStringAttr(AXUIElementRef el, CFStringRef attr) {
 
 static AXUIElementRef HaloFindAXElement(AXUIElementRef root, BOOL (^pred)(AXUIElementRef), int depth) {
     if (!root || depth > 16) return NULL;
+    HaloAXApplyTimeout(root);
     if (pred(root)) {
         CFRetain(root);
         return root;
@@ -148,7 +162,9 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
             return;
         }
 
-        AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
+        pid_t targetPID = app.processIdentifier;
+        AXUIElementRef appEl = AXUIElementCreateApplication(targetPID);
+        HaloAXApplyTimeout(appEl);
         AXUIElementRef winEl = NULL;
         if (appEl) {
             CFTypeRef w = NULL;
@@ -170,13 +186,24 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
                 clickedNew = YES;
             }
         }
-        if (!clickedNew) {
+        if (!clickedNew && HaloFrontmostIsPID(targetPID)) {
+            // ⌘N 是盲发：前台不是目标 App 时跳过（可能只是激活慢，第二阶段再确认是否中止），
+            // 绝不能把 ⌘N 打进用户刚切过去的 App 里新建窗口/文档
             HaloPostKey(45 /* N */, kCGEventFlagMaskCommand);
         }
         if (winEl) CFRelease(winEl);
 
         // 2. 等待新对话输入框就绪（400ms），寻找可编辑输入框并粘贴 + 回车发送
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.42 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            // 等待期间用户切走的话，后面的 ⌘V/回车会打进别的 App，必须再次确认前台
+            if (!HaloFrontmostIsPID(targetPID)) {
+                NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                [pb clearContents];
+                if (prompt.length > 0) [pb setString:prompt forType:NSPasteboardTypeString];
+                halo_native_notify("Halo AI 划词", "目标 AI 应用不在前台，内容已复制到剪贴板。");
+                if (appEl) CFRelease(appEl);
+                return;
+            }
             AXUIElementRef freshWin = NULL;
             if (appEl) {
                 CFTypeRef w = NULL;
@@ -246,6 +273,12 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
                 HaloPostKey(9 /* V */, kCGEventFlagMaskCommand);
 
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!HaloFrontmostIsPID(targetPID)) {
+                        // 前台已变：还原原剪贴板并中止，绝不把提示词/回车打进别的 App
+                        HaloRestorePasteboard(pb, saved);
+                        halo_native_notify("Halo AI 划词", "目标 AI 应用不在前台，已取消发送。");
+                        return;
+                    }
                     if (prompt.length > 0) {
                         [pb clearContents];
                         NSPasteboardItem *txtItem = [[NSPasteboardItem alloc] init];
@@ -255,7 +288,11 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
                         HaloPostKey(9 /* V */, kCGEventFlagMaskCommand);
                     }
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        HaloPostKey(36 /* Return */, 0);
+                        if (HaloFrontmostIsPID(targetPID)) {
+                            HaloPostKey(36 /* Return */, 0);
+                        } else {
+                            halo_native_notify("Halo AI 划词", "目标 AI 应用不在前台，已取消发送。");
+                        }
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             HaloRestorePasteboard(pb, saved);
                         });
@@ -270,7 +307,12 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
                 HaloPostKey(9 /* V */, kCGEventFlagMaskCommand);
 
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    HaloPostKey(36 /* Return */, 0);
+                    // 回车是盲发：前台已变就不发送，避免在别的 App 里误触发回车
+                    if (HaloFrontmostIsPID(targetPID)) {
+                        HaloPostKey(36 /* Return */, 0);
+                    } else {
+                        halo_native_notify("Halo AI 划词", "目标 AI 应用不在前台，已取消发送。");
+                    }
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         HaloRestorePasteboard(pb, saved);
                     });
@@ -447,7 +489,7 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
 
 @implementation HaloSelectionBarController {
     BOOL _enabled;
-    BOOL _suppressed;
+    NSInteger _suppressCount; // 抑制引用计数：截图/分屏拖拽各自成对增减，互不误解
     BOOL _visible;
 
     id _monitor;
@@ -484,20 +526,40 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
         [self startMonitor];
     } else {
         [self stopMonitor];
+        [self resetDragState];
         [self hideBar];
     }
 }
 
+- (BOOL)isSuppressed {
+    return _suppressCount > 0;
+}
+
 - (void)setSuppressed:(BOOL)suppressed {
-    _suppressed = suppressed;
-    if (suppressed) [self hideBar];
+    if (suppressed) {
+        _suppressCount++;
+        // 抑制期间鼠标抬起事件会被监听吞掉，先把拖选状态复位，
+        // 否则 _dragging/_downWin 会永久卡住，解除抑制后一次普通抬起就误触发划词
+        [self resetDragState];
+        [self hideBar];
+    } else if (_suppressCount > 0) {
+        _suppressCount--;
+    }
 }
 
 - (void)stop {
     _enabled = NO;
+    _suppressCount = 0; // 停用即清零，避免计数残留导致重新启用后浮条永远不出现
     [self stopMonitor];
-    [self releaseDownWin];
+    [self resetDragState];
     [self hideBar];
+}
+
+// 拖选状态统一复位：鼠标抬起、取消（右键/Esc）、抑制、停用时都要走这里
+- (void)resetDragState {
+    _dragging = NO;
+    _windowMoved = NO;
+    [self releaseDownWin];
 }
 
 - (void)ensurePanel {
@@ -531,7 +593,12 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
         | NSEventMaskRightMouseDown | NSEventMaskScrollWheel | NSEventMaskKeyDown;
     _monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
         HaloSelectionBarController *strong = weakSelf;
-        if (!strong || !strong->_enabled || strong->_suppressed) return;
+        if (!strong || !strong->_enabled) return;
+        if ([strong isSuppressed]) {
+            // 抑制期间不响应划词，但鼠标抬起仍要复位拖选状态，防止状态卡死带到解除抑制之后
+            if (event.type == NSEventTypeLeftMouseUp) [strong resetDragState];
+            return;
+        }
         switch (event.type) {
             case NSEventTypeLeftMouseDown:
                 [strong handleMouseDown:event];
@@ -543,8 +610,15 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
                 [strong handleMouseUp:event];
                 break;
             case NSEventTypeRightMouseDown:
-            case NSEventTypeScrollWheel:
+                // 右键视为取消本次拖选，复位状态避免后续抬起误触发
+                [strong resetDragState];
+                if (strong->_visible) [strong hideBar];
+                break;
             case NSEventTypeKeyDown:
+                if (event.keyCode == 53 /* Esc */) [strong resetDragState];
+                if (strong->_visible) [strong hideBar];
+                break;
+            case NSEventTypeScrollWheel:
                 if (strong->_visible) [strong hideBar];
                 break;
             default:
@@ -602,9 +676,11 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
 
     AXUIElementRef appRef = AXUIElementCreateApplication(front.processIdentifier);
     if (!appRef) return;
+    HaloAXApplyTimeout(appRef);
     CFTypeRef w = NULL;
     if (AXUIElementCopyAttributeValue(appRef, kAXFocusedWindowAttribute, &w) == kAXErrorSuccess && w) {
         _downWin = (AXUIElementRef)w;
+        HaloAXApplyTimeout(_downWin);
         CFTypeRef pv = NULL;
         if (AXUIElementCopyAttributeValue(_downWin, kAXPositionAttribute, &pv) == kAXErrorSuccess && pv) {
             if (CFGetTypeID(pv) == AXValueGetTypeID() && AXValueGetValue((AXValueRef)pv, kAXValueCGPointType, &_downWinPos)) {
@@ -640,7 +716,7 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
     BOOL wasDrag = _dragging;
     BOOL wasWinMove = _windowMoved;
     NSInteger clicks = event.clickCount;
-    [self releaseDownWin];
+    [self resetDragState]; // 抬起即复位，残留的 _dragging 会让下一次普通点击误判为拖选
 
     if (wasWinMove || (!wasDrag && clicks < 2)) return;
     if (!AXIsProcessTrusted()) return;
@@ -656,7 +732,7 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
 
     pid_t pid = front.processIdentifier;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!self->_enabled || self->_suppressed) return;
+        if (!self->_enabled || [self isSuppressed]) return;
         [self detectSelectedTextForPID:pid allowClipboardFallback:wasDrag atPoint:upPt];
     });
 }
@@ -666,6 +742,7 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
     if (outRole) *outRole = nil;
     AXUIElementRef appRef = AXUIElementCreateApplication(pid);
     if (!appRef) return nil;
+    HaloAXApplyTimeout(appRef);
 
     CFTypeRef focused = NULL;
     AXError err = AXUIElementCopyAttributeValue(appRef, kAXFocusedUIElementAttribute, &focused);
@@ -673,6 +750,7 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
     if (err != kAXErrorSuccess || !focused) return nil;
 
     AXUIElementRef el = (AXUIElementRef)focused;
+    HaloAXApplyTimeout(el);
     if (outRole) {
         *outRole = HaloAXStringAttr(el, kAXRoleAttribute);
     }
@@ -699,21 +777,44 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
             @"AXSplitter", @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton",
             @"AXMenuItem", @"AXTabGroup", @"AXToolbar", @"AXColorWell",
             nil];
-        // 终端 / 视频剪辑 / 3D 建模软件里无选区发 ⌘C 可能产生意外行为，仅走零侵入 AX 读选区
+        // 终端 / 视频剪辑 / 3D 建模软件里无选区发 ⌘C 可能产生意外行为，仅走零侵入 AX 读选区；
+        // 密码管理器里盲 ⌘C 可能把密码拷进剪贴板并被浮条展示，同样只走 AX
         noBlindCopyApps = [NSSet setWithObjects:
             @"com.apple.Terminal", @"com.googlecode.iterm2",
             @"net.kovidgoyal.kitty", @"com.mitchellh.ghostty",
+            @"dev.warp.Warp-Stable", @"org.alacritty",
+            @"com.github.wez.wezterm", @"co.zeit.hyper",
             @"com.lemon.lvpro", @"org.blenderfoundation.blender",
+            @"com.apple.Passwords", @"com.apple.keychainaccess",
+            @"com.1password.1password", @"com.agilebits.onepassword7",
+            @"com.bitwarden.desktop", @"org.keepassxc.keepassxc",
+            @"com.lastpass.LastPass",
             nil];
     });
     if (role.length > 0 && [nonTextRoles containsObject:role]) return YES;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     NSString *bid = app.bundleIdentifier ?: @"";
     if (bid.length > 0 && [noBlindCopyApps containsObject:bid]) return YES;
+    // 同类 App 的 bundle ID 变体很多（渠道版/改名版），再用子串兜底；
+    // 误判的代价只是不盲复制、改走 AX 读选区，不会误伤正常划词
+    NSString *bidLower = bid.lowercaseString;
+    static NSArray<NSString *> *noBlindCopyHints = nil;
+    static dispatch_once_t hintOnce;
+    dispatch_once(&hintOnce, ^{
+        noBlindCopyHints = @[@"1password", @"bitwarden", @"keepass", @"lastpass",
+                             @"dashlane", @"enpass", @"nordpass", @"protonpass", @"authy",
+                             @"terminal", @"iterm", @"kitty", @"ghostty",
+                             @"warp", @"alacritty", @"wezterm"];
+    });
+    for (NSString *hint in noBlindCopyHints) {
+        if ([bidLower containsString:hint]) return YES;
+    }
     return NO;
 }
 
 - (void)detectSelectedTextForPID:(pid_t)pid allowClipboardFallback:(BOOL)allowFallback atPoint:(NSPoint)pt {
+    // 抬起后延迟 60ms 才检测，用户可能已切走；前台不是选区所在 App 就放弃，避免浮条串到别的 App
+    if (!HaloFrontmostIsPID(pid)) return;
     BOOL isSecure = NO;
     NSString *focusedRole = nil;
     NSString *text = [self readAXSelectedTextForPID:pid isSecure:&isSecure focusedRole:&focusedRole];
@@ -729,6 +830,8 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
     if (!allowFallback) return;
     if ([self shouldSkipClipboardFallbackForPID:pid focusedRole:focusedRole]) return;
     if (([NSEvent modifierFlags] & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) != 0) return;
+    // 盲 ⌘C 只会落到前台 App：发之前再确认一次目标 PID 未变，防把别的 App 的内容拷出来
+    if (!HaloFrontmostIsPID(pid)) return;
 
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     NSInteger beforeCount = pb.changeCount;
@@ -751,7 +854,7 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
 }
 
 - (void)showBarWithText:(NSString *)text nearPoint:(NSPoint)pt {
-    if (!_enabled || _suppressed) return;
+    if (!_enabled || [self isSuppressed]) return;
     [self ensurePanel];
     _selectedText = [text copy];
 
@@ -836,49 +939,90 @@ static void HaloDispatchToAI(NSString *prompt, NSData *optionalPngData) {
 
 // ── C ABI 门面 ───────────────────────────────────────────────────────────
 
+static BOOL HaloSelIsTempAIShotInPins(NSString *path) {
+    if (path.length == 0) return NO;
+    NSString *stdPath = [path stringByStandardizingPath];
+    if (![stdPath.lastPathComponent hasPrefix:@"ai_shot_"]) return NO;
+    NSString *pinsDir = [[NSHomeDirectory() stringByAppendingPathComponent:@".halo/pins"] stringByStandardizingPath];
+    return [[stdPath stringByDeletingLastPathComponent] isEqualToString:pinsDir];
+}
+
 void halo_selection_bar_set_enabled(bool enabled, const char *target_utf8) {
-    NSString *target = (target_utf8 && target_utf8[0] != '\0') ? [NSString stringWithUTF8String:target_utf8] : @"siri";
-    dispatch_block_t work = ^{
-        [[HaloSelectionBarController shared] setEnabled:enabled ? YES : NO target:target];
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *target = (target_utf8 && target_utf8[0] != '\0')
+            ? [NSString stringWithUTF8String:target_utf8]
+            : nil;
+        dispatch_block_t work = ^{
+            NSString *resolved = (target.length > 0) ? target : (gAITarget ?: @"gemini");
+            [[HaloSelectionBarController shared] setEnabled:enabled ? YES : NO target:resolved];
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void halo_selection_bar_set_suppressed(bool suppressed) {
-    dispatch_block_t work = ^{
-        [[HaloSelectionBarController shared] setSuppressed:suppressed ? YES : NO];
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        dispatch_block_t work = ^{
+            [[HaloSelectionBarController shared] setSuppressed:suppressed ? YES : NO];
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void halo_selection_bar_stop(void) {
-    dispatch_block_t work = ^{
-        [[HaloSelectionBarController shared] stop];
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        dispatch_block_t work = ^{
+            [[HaloSelectionBarController shared] stop];
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void halo_ai_send_image_path(const char *path_utf8, const char *prompt_utf8) {
     if (!path_utf8 || path_utf8[0] == '\0') return;
-    NSString *path = [NSString stringWithUTF8String:path_utf8];
-    NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0') ? [NSString stringWithUTF8String:prompt_utf8] : @"请帮我解读这张截图里的内容：";
-    dispatch_block_t work = ^{
-        // Gemini 模式：直接唤出 Gemini 原生迷你对话小屏并附上原图（支持真实看图，不强转文字）
-        if ([gAITarget isEqualToString:@"gemini"]) {
-            halo_ai_popup_ask_image(path.UTF8String, prompt.UTF8String);
-            return;
-        }
-        NSData *png = [NSData dataWithContentsOfFile:path];
-        if ([path.lastPathComponent hasPrefix:@"ai_shot_"]) {
-            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        }
-        if (png.length > 0) {
-            HaloDispatchToAI(prompt, png);
-        }
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:path_utf8];
+        if (path.length == 0) return;
+        NSString *prompt = (prompt_utf8 && prompt_utf8[0] != '\0')
+            ? ([NSString stringWithUTF8String:prompt_utf8] ?: @"请帮我解读这张截图里的内容：")
+            : @"请帮我解读这张截图里的内容：";
+        dispatch_block_t work = ^{
+            // Gemini 模式：直接唤出 Gemini 原生迷你对话小屏并附上原图（支持真实看图，不强转文字）
+            if ([gAITarget isEqualToString:@"gemini"]) {
+                halo_ai_popup_ask_image(path.UTF8String, prompt.UTF8String);
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSData *raw = [NSData dataWithContentsOfFile:path];
+                if (HaloSelIsTempAIShotInPins(path)) {
+                    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+                }
+                if (raw.length == 0) return;
+                // 统一转为 PNG 字节，避免把 JPEG/HEIC/WebP 原始字节错标成 NSPasteboardTypePNG；
+                // 转换失败且原始字节本身不是 PNG 时宁可只发提示词，也不贴一张坏图
+                NSData *png = nil;
+                NSImage *img = [[NSImage alloc] initWithData:raw];
+                if (img) {
+                    NSData *tiff = [img TIFFRepresentation];
+                    NSBitmapImageRep *rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+                    NSData *encoded = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    if (encoded.length > 0) png = encoded;
+                }
+                if (!png) {
+                    static const uint8_t kPNGMagic[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+                    if (raw.length >= sizeof(kPNGMagic) && memcmp(raw.bytes, kPNGMagic, sizeof(kPNGMagic)) == 0) {
+                        png = raw;
+                    }
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    HaloDispatchToAI(prompt, png);
+                });
+            });
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }

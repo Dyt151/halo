@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use crate::config::ConfigService;
-use crate::core::clipboard::types::{hash_content, ClipContent, ClipItem, ContentType, HistoryQuery, SyncState};
+use crate::core::clipboard::types::{
+    hash_content, ClipContent, ClipItem, ContentType, HistoryQuery, SyncState,
+};
 use crate::core::history::HistoryService;
 use crate::qa_tests::test_db;
 
@@ -199,7 +201,10 @@ fn tag_filter_returns_only_matching_tag() {
         .insert(item_with_tag("work two", Some("work".to_string())))
         .unwrap();
     let c = svc
-        .insert(item_with_tag("personal stuff", Some("personal".to_string())))
+        .insert(item_with_tag(
+            "personal stuff",
+            Some("personal".to_string()),
+        ))
         .unwrap();
     svc.insert(item("untagged")).unwrap();
 
@@ -316,7 +321,11 @@ fn capacity_limits_by_item_count() {
     svc.insert(item("first")).unwrap();
     svc.insert(item("second")).unwrap();
     svc.insert(item("third")).unwrap();
-    assert_eq!(svc.stats().unwrap().total, 2, "超出 max_items 应淘汰最旧条目");
+    assert_eq!(
+        svc.stats().unwrap().total,
+        2,
+        "超出 max_items 应淘汰最旧条目"
+    );
 }
 
 #[test]
@@ -338,7 +347,7 @@ fn capacity_limits_by_total_bytes() {
     let svc = svc(1000, 30);
     svc.insert(item("aaaaaaaaaaaaaaaaaaaaa")).unwrap(); // 21 bytes
     svc.insert(item("bbbbbbbbbbbbbbbbbbbbb")).unwrap(); // 21 bytes
-    // 总量 42 > 30，应淘汰最旧的 1 条，保留 1 条。
+                                                        // 总量 42 > 30，应淘汰最旧的 1 条，保留 1 条。
     let stats = svc.stats().unwrap();
     assert_eq!(stats.total, 1, "超出 max_bytes 应淘汰最旧条目");
 }
@@ -412,7 +421,8 @@ fn fts_search_chinese_full_token() {
 #[test]
 fn fts_search_chinese_substring_matches() {
     let svc = svc(100, MB);
-    svc.insert(item("你好世界，今天晚上去体育场跑五公里")).unwrap();
+    svc.insert(item("你好世界，今天晚上去体育场跑五公里"))
+        .unwrap();
     svc.insert(item("另一条不相关记录")).unwrap();
 
     // 2 字短词走 LIKE 兜底
@@ -470,8 +480,11 @@ fn ttl_evicts_items_older_than_days() {
     let svc = HistoryService::new(db.clone(), config);
 
     let old_id = svc.insert(item("old entry")).unwrap();
-    let two_days_ago =
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64 - 2 * 86_400_000;
+    let two_days_ago = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 2 * 86_400_000;
     {
         let conn = db.lock().unwrap();
         conn.execute(
@@ -501,8 +514,11 @@ fn ttl_keeps_pinned_items() {
 
     let pinned_id = svc.insert(item("pinned old")).unwrap();
     svc.pin(pinned_id, true).unwrap();
-    let two_days_ago =
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64 - 2 * 86_400_000;
+    let two_days_ago = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 2 * 86_400_000;
     {
         let conn = db.lock().unwrap();
         conn.execute(
@@ -600,7 +616,10 @@ fn replace_by_time_updates_row_in_place_and_preserves_user_flags() {
     assert!(!inserted, "同时间戳+来源应原位更新而非新增");
 
     let updated = svc.get(id).unwrap();
-    assert_eq!(updated.content, ClipContent::Text("第二版内容（重导入）".to_string()));
+    assert_eq!(
+        updated.content,
+        ClipContent::Text("第二版内容（重导入）".to_string())
+    );
     assert!(updated.pinned, "置顶状态应保留");
     assert!(updated.favorite, "收藏状态应保留");
     assert_eq!(updated.tag.as_deref(), Some("组A"), "标签应保留");
@@ -641,8 +660,12 @@ fn delete_keeps_image_file_for_undo_and_restores_row() {
     let path = temp_png();
     let p = path.to_string_lossy().into_owned();
 
-    let id1 = svc.insert_with_time(image_item(&p, 2, 3, 1_000), 1_000).unwrap();
-    let id2 = svc.insert_with_time(image_item(&p, 2, 4, 1_001), 1_001).unwrap();
+    let id1 = svc
+        .insert_with_time(image_item(&p, 2, 3, 1_000), 1_000)
+        .unwrap();
+    let id2 = svc
+        .insert_with_time(image_item(&p, 2, 4, 1_001), 1_001)
+        .unwrap();
 
     svc.delete(id1).unwrap();
     assert!(path.exists(), "仍被 id2 引用，文件不得删除");
@@ -660,11 +683,30 @@ fn delete_keeps_image_file_for_undo_and_restores_row() {
 #[test]
 fn clear_removes_all_image_files() {
     let svc = svc(100, 100 * MB);
-    let path = temp_png();
-    let p = path.to_string_lossy().into_owned();
-    svc.insert_with_time(image_item(&p, 2, 3, 1_000), 1_000).unwrap();
+    // 位于 files_dir() 内的图片应随 clear() 一并删除；位于外部目录的文件不得被误删。
+    let files_dir = crate::storage::files_dir();
+    std::fs::create_dir_all(&files_dir).unwrap();
+    let owned_path = files_dir.join(format!("qa_clear_{}.png", uuid::Uuid::new_v4()));
+    image::RgbaImage::from_pixel(2, 3, image::Rgba([1, 2, 3, 255]))
+        .save(&owned_path)
+        .unwrap();
+    let external_path = temp_png();
+
+    svc.insert_with_time(
+        image_item(&owned_path.to_string_lossy(), 2, 3, 1_000),
+        1_000,
+    )
+    .unwrap();
+    svc.insert_with_time(
+        image_item(&external_path.to_string_lossy(), 2, 3, 1_001),
+        1_001,
+    )
+    .unwrap();
+
     svc.clear().unwrap();
-    assert!(!path.exists());
+    assert!(!owned_path.exists(), "files_dir() 内的图片应被清理");
+    assert!(external_path.exists(), "files_dir() 外的图片不得被删除");
+    let _ = std::fs::remove_dir_all(external_path.parent().unwrap());
 }
 
 #[test]
@@ -675,7 +717,8 @@ fn undo_and_redo_preserve_image_ocr_and_return_hash() {
     let img = image_item(&p, 200, 120, 1_000);
     let expected_hash = img.hash.clone();
     let id = svc.insert_with_time(img, 1_000).unwrap();
-    svc.update_image_ocr_text(id, "关键发票号 INV-2026-9988").unwrap();
+    svc.update_image_ocr_text(id, "关键发票号 INV-2026-9988")
+        .unwrap();
 
     svc.delete(id).unwrap();
     let restored = svc.undo().unwrap().expect("undo should restore item");
@@ -685,12 +728,18 @@ fn undo_and_redo_preserve_image_ocr_and_return_hash() {
         Some("关键发票号 INV-2026-9988")
     );
 
-    let (redone_id, redone_hash) = svc.redo_with_hash().unwrap().expect("redo should delete item");
+    let (redone_id, redone_hash) = svc
+        .redo_with_hash()
+        .unwrap()
+        .expect("redo should delete item");
     assert_eq!(redone_id, restored.id);
     assert_eq!(redone_hash, expected_hash);
     assert!(svc.get(redone_id).is_err());
 
-    let restored_again = svc.undo().unwrap().expect("second undo should still keep OCR");
+    let restored_again = svc
+        .undo()
+        .unwrap()
+        .expect("second undo should still keep OCR");
     assert_eq!(
         svc.get_search_text(restored_again.id).unwrap().as_deref(),
         Some("关键发票号 INV-2026-9988")
@@ -720,7 +769,12 @@ fn query_skips_corrupt_rows_instead_of_failing() {
     let service = svc_over(&db);
     service.insert_with_time(item("正常条目"), 2_000).unwrap();
     // 旧版本写坏的形态：字符串值少了引号。
-    insert_raw(&db, "text", "{\"kind\":\"text\",\"value\":少了一对引号}", 3_000);
+    insert_raw(
+        &db,
+        "text",
+        "{\"kind\":\"text\",\"value\":少了一对引号}",
+        3_000,
+    );
 
     // 以前这里整份查询直接报错（面板「一条都没有 + 看不懂的报错」），
     // 现在只跳过坏行，其它条目照常返回。
@@ -754,8 +808,18 @@ fn query_reports_error_when_every_row_is_corrupt() {
 fn repair_corrupt_content_salvages_unquoted_json() {
     let db = test_db();
     let service = svc_over(&db);
-    insert_raw(&db, "text", "{\"kind\":\"text\",\"value\":少了一对引号}", 1_000);
-    insert_raw(&db, "html", "{\"kind\":\"html\",\"value\":\"<b>ok</b>\"}", 1_001);
+    insert_raw(
+        &db,
+        "text",
+        "{\"kind\":\"text\",\"value\":少了一对引号}",
+        1_000,
+    );
+    insert_raw(
+        &db,
+        "html",
+        "{\"kind\":\"html\",\"value\":\"<b>ok</b>\"}",
+        1_001,
+    );
     insert_raw(&db, "image", "{\"kind\":\"image\",\"value\":oops}", 1_002);
 
     // 只能修 text/html 这种「正文直接裸在 value 后」的形态；图片坏行救不回来，
@@ -764,11 +828,17 @@ fn repair_corrupt_content_salvages_unquoted_json() {
     assert_eq!(service.repair_corrupt_content(), 0, "修复应当幂等");
 
     let items = query_all(&service);
-    assert_eq!(items.len(), 2, "修好一条 + 本来就正常一条 + 无法修复的一条被跳过");
+    assert_eq!(
+        items.len(),
+        2,
+        "修好一条 + 本来就正常一条 + 无法修复的一条被跳过"
+    );
     assert!(items
         .iter()
         .any(|it| it.content == ClipContent::Text("少了一对引号".to_string())));
-    assert!(items.iter().any(|it| it.content == ClipContent::Html("<b>ok</b>".to_string())));
+    assert!(items
+        .iter()
+        .any(|it| it.content == ClipContent::Html("<b>ok</b>".to_string())));
 }
 
 #[test]
@@ -788,8 +858,16 @@ fn mutating_missing_clip_reports_2001() {
     // UPDATE 0 行不能静默当成成功。
     assert_eq!(svc.pin(4242, true).unwrap_err().code, 2001);
     assert_eq!(svc.favorite(4242, true).unwrap_err().code, 2001);
-    assert_eq!(svc.set_tag(4242, Some("工作".to_string())).unwrap_err().code, 2001);
-    assert_eq!(svc.set_tag(4242, Some("   ".to_string())).unwrap_err().code, 2001);
+    assert_eq!(
+        svc.set_tag(4242, Some("工作".to_string()))
+            .unwrap_err()
+            .code,
+        2001
+    );
+    assert_eq!(
+        svc.set_tag(4242, Some("   ".to_string())).unwrap_err().code,
+        2001
+    );
 }
 
 #[test]
@@ -798,7 +876,11 @@ fn set_tag_trims_and_limits_length() {
     let id = svc.insert(item("tag-limits")).unwrap();
 
     svc.set_tag(id, Some("  工作  ".to_string())).unwrap();
-    assert_eq!(svc.get(id).unwrap().tag.as_deref(), Some("工作"), "首尾空白应被裁掉");
+    assert_eq!(
+        svc.get(id).unwrap().tag.as_deref(),
+        Some("工作"),
+        "首尾空白应被裁掉"
+    );
 
     svc.set_tag(id, Some("   ".to_string())).unwrap();
     assert_eq!(svc.get(id).unwrap().tag, None, "纯空白等同清除标签");

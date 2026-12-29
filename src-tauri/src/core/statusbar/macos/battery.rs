@@ -162,7 +162,9 @@ fn adapter_watts() -> Option<u32> {
         if details.is_null() {
             return None;
         }
-        let watts = dict_i64(details, "Watts").filter(|v| *v > 0).map(|v| v as u32);
+        let watts = dict_i64(details, "Watts")
+            .filter(|v| *v > 0)
+            .map(|v| v as u32);
         cf::release(details);
         watts
     }

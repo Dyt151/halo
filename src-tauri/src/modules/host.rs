@@ -87,8 +87,12 @@ impl ModuleHost {
         };
         for manifest in manifests {
             let known = matches!(
-                conn.query_row("SELECT 1 FROM modules WHERE id = ?1", [&manifest.id], |_| Ok(()))
-                    .optional(),
+                conn.query_row(
+                    "SELECT 1 FROM modules WHERE id = ?1",
+                    [&manifest.id],
+                    |_| Ok(())
+                )
+                .optional(),
                 Ok(Some(()))
             );
             if known {
@@ -130,11 +134,7 @@ impl ModuleHost {
     /// 模块目录内的入口文件（sidecar 可执行文件 / iframe 页面）。
     fn entry_path(&self, id: &ModuleId, entry: &str) -> CommandResult<PathBuf> {
         if !super::manifest::safe_relative_path(entry) {
-            return Err(AppError::with_details(
-                4001,
-                "模块入口路径不合法",
-                entry,
-            ));
+            return Err(AppError::with_details(4001, "模块入口路径不合法", entry));
         }
         Ok(self.module_dir(id)?.join(entry))
     }
@@ -223,7 +223,10 @@ impl ModuleHost {
         // 源目录就是安装目标时（用户把模块直接放进 modules/ 再点「安装」）
         // 不能「先删目标再复制」：那等于把源一起删掉，后续复制必定失败，
         // 模块目录也就永久没了。这种情形直接入库。
-        let src_is_dest = match (std::fs::canonicalize(src_path), std::fs::canonicalize(&dest)) {
+        let src_is_dest = match (
+            std::fs::canonicalize(src_path),
+            std::fs::canonicalize(&dest),
+        ) {
             (Ok(a), Ok(b)) => a == b,
             _ => src_path == dest.as_path(),
         };
@@ -236,7 +239,11 @@ impl ModuleHost {
                 // 否则模块目录里会多出一个「装了一半」的残留目录，
                 // 用户重装时还要手动去删。
                 let _ = std::fs::remove_dir_all(&dest);
-                return Err(AppError::with_details(4001, "复制模块文件失败", e.to_string()));
+                return Err(AppError::with_details(
+                    4001,
+                    "复制模块文件失败",
+                    e.to_string(),
+                ));
             }
         }
 
@@ -244,7 +251,13 @@ impl ModuleHost {
         let inserted = conn.execute(
             "INSERT INTO modules (id, name, version, manifest, enabled, grants, installed_at)
              VALUES (?1, ?2, ?3, ?4, 0, '[]', ?5)",
-            params![manifest.id, manifest.name, manifest.version.to_string(), manifest_json, now_ms()],
+            params![
+                manifest.id,
+                manifest.name,
+                manifest.version.to_string(),
+                manifest_json,
+                now_ms()
+            ],
         );
         if let Err(e) = inserted {
             // 入库失败就把刚复制过去的目录删掉：否则模块目录里会留下一个
@@ -271,7 +284,7 @@ impl ModuleHost {
         Ok(())
     }
 
-    /// 启用模块：校验授权子集 → 落库 → 门控授权 → 启动实例。
+    /// 启用模块：校验授权子集 → 停止旧实例 → 启动新实例 → 落库并授权（失败不留脏状态）。
     pub async fn enable(&self, id: &ModuleId, grants: Vec<Capability>) -> CommandResult<()> {
         let manifest = self.load_installed_manifest(id)?;
 
@@ -286,23 +299,20 @@ impl ModuleHost {
             }
         }
 
-        let grants_json = serde_json::to_string(&grants)?;
-        {
-            let conn = self.db.lock_ok();
-            conn.execute(
-                "UPDATE modules SET enabled = 1, grants = ?1 WHERE id = ?2",
-                params![grants_json, id],
-            )?;
+        // 若此前已有运行中实例，先停止再重启，避免遗留孤儿 sidecar 进程。
+        if let Some(old) = self.instances.lock_ok().remove(id) {
+            let _ = old.stop();
         }
-        self.gate.grant(id, &grants);
 
         let instance = Arc::new(ModuleInstance::new(id.clone(), grants.clone()));
 
         match manifest.runtime {
             ModuleRuntime::Sidecar => {
-                let backend = manifest.entry.backend.clone().ok_or_else(|| {
-                    AppError::new(4001, "sidecar 模块缺少 entry.backend")
-                })?;
+                let backend = manifest
+                    .entry
+                    .backend
+                    .clone()
+                    .ok_or_else(|| AppError::new(4001, "sidecar 模块缺少 entry.backend"))?;
                 let program = self.resolve_in_module(id, &backend)?;
                 let sidecar = SidecarHandle::spawn(&program, &[])
                     .await
@@ -313,13 +323,33 @@ impl ModuleHost {
             ModuleRuntime::Wasm => instance.set_handle(InstanceHandle::Wasm),
         }
 
+        self.gate.grant(id, &grants);
+
         let ctx = ModuleContext {
             module_dir: self.module_dir(id)?,
             bus: self.bus.clone(),
             sender: ModuleSender::new(id.clone(), self.bus.clone(), self.gate.clone()),
             grants: Arc::from(grants.clone()),
         };
-        instance.start(ctx)?;
+        if let Err(err) = instance.start(ctx) {
+            let _ = instance.stop();
+            self.gate.revoke(id);
+            return Err(err);
+        }
+
+        let grants_json = serde_json::to_string(&grants)?;
+        let db_res = {
+            let conn = self.db.lock_ok();
+            conn.execute(
+                "UPDATE modules SET enabled = 1, grants = ?1 WHERE id = ?2",
+                params![grants_json, id],
+            )
+        };
+        if let Err(err) = db_res {
+            let _ = instance.stop();
+            self.gate.revoke(id);
+            return Err(err.into());
+        }
 
         // 心跳监测：进程退出 → 标记 Crashed 并广播（不阻断核心）。
         if manifest.runtime == ModuleRuntime::Sidecar {
@@ -346,16 +376,21 @@ impl ModuleHost {
         Ok(())
     }
 
+    /// 退出前停止全部运行中的模块实例，避免遗留孤儿 sidecar 子进程。
+    pub fn stop_all(&self) {
+        let all: Vec<_> = self.instances.lock_ok().drain().collect();
+        for (_, instance) in all {
+            let _ = instance.stop();
+        }
+    }
+
     /// 禁用模块：停止实例 → 落库 → 撤销授权。
     pub fn disable(&self, id: &ModuleId) -> CommandResult<()> {
         if let Some(instance) = self.instances.lock_ok().remove(id) {
             let _ = instance.stop();
         }
         let conn = self.db.lock_ok();
-        let updated = conn.execute(
-            "UPDATE modules SET enabled = 0 WHERE id = ?1",
-            [id],
-        )?;
+        let updated = conn.execute("UPDATE modules SET enabled = 0 WHERE id = ?1", [id])?;
         // 0 行 = 这个 id 根本没装：无提示地「成功」会让用户以为已经禁用/卸载了，
         // 实际库里本来就没有这条记录。
         if updated == 0 {
@@ -379,7 +414,15 @@ impl ModuleHost {
             let enabled: i64 = row.get(4)?;
             let grants_json: String = row.get(5)?;
             let installed_at: i64 = row.get(6)?;
-            Ok((id, name, version, manifest_json, enabled != 0, grants_json, installed_at))
+            Ok((
+                id,
+                name,
+                version,
+                manifest_json,
+                enabled != 0,
+                grants_json,
+                installed_at,
+            ))
         })?;
 
         let instances = self.instances.lock_ok();
@@ -390,7 +433,10 @@ impl ModuleHost {
                 .map_err(|e| AppError::with_details(4001, "模块清单损坏", e.to_string()))?;
             let grants: Vec<Capability> = serde_json::from_str(&grants_json).unwrap_or_default();
             // 未加载的模块统一呈现为已停止；实际运行态由实例表决定。
-            let state = instances.get(&id).map(|i| i.state()).unwrap_or(ModuleState::Stopped);
+            let state = instances
+                .get(&id)
+                .map(|i| i.state())
+                .unwrap_or(ModuleState::Stopped);
             records.push(ModuleRecord {
                 id,
                 name,
@@ -497,11 +543,7 @@ impl ModuleHost {
                 return Err(AppError::with_details(
                     4004,
                     "模块界面文件太大",
-                    format!(
-                        "{} KB，上限 {} KB",
-                        meta.len() / 1024,
-                        MAX_UI_BYTES / 1024
-                    ),
+                    format!("{} KB，上限 {} KB", meta.len() / 1024, MAX_UI_BYTES / 1024),
                 ));
             }
         }
@@ -532,7 +574,9 @@ impl ModuleHost {
     fn load_installed_manifest(&self, id: &ModuleId) -> CommandResult<ModuleManifest> {
         let conn = self.db.lock_ok();
         let json: Option<String> = conn
-            .query_row("SELECT manifest FROM modules WHERE id = ?1", [id], |r| r.get(0))
+            .query_row("SELECT manifest FROM modules WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
             .optional()?;
         let json = json.ok_or_else(|| AppError::with_details(4002, "模块未安装", id))?;
         serde_json::from_str(&json)
@@ -540,16 +584,22 @@ impl ModuleHost {
     }
 }
 
-/// 递归复制目录（安装模块包用）。
+/// 递归复制目录（安装模块包用），严格拒绝任何符号链接以防宿主机敏感文件被物化进模块目录。
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("模块包不允许包含符号链接: {}", entry.path().display()),
+            ));
+        }
         let target = dst.join(entry.file_name());
         if file_type.is_dir() {
             copy_dir_all(&entry.path(), &target)?;
-        } else {
+        } else if file_type.is_file() {
             std::fs::copy(entry.path(), target)?;
         }
     }
@@ -643,6 +693,28 @@ mod tests {
         host.install(&pkg).expect("原地安装应当成功");
         assert!(pkg.join("module.json").exists(), "源目录被删掉了");
         assert_eq!(host.list().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_symlinks_in_module_package() {
+        use std::os::unix::fs::symlink;
+
+        let root = scratch("symlink");
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+
+        let pkg = root.join("incoming-pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("module.json"), manifest_json("com.halo.evil")).unwrap();
+        symlink(&secret, pkg.join("leak.txt")).unwrap();
+
+        let (host, modules_dir) = host_at(&root);
+        let err = host.install(&pkg).expect_err("必须拒绝含符号链接的模块包");
+        assert!(err.details.unwrap_or_default().contains("符号链接"));
+        assert!(!modules_dir.join("com.halo.evil").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

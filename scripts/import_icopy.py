@@ -166,14 +166,22 @@ def lzfse_decompress(raw: bytes) -> bytes | None:
     lib = _lzfse_lib()
     if lib is None:
         return None
+    max_cap = 64 << 20  # 64 MiB 上限，防止损坏头部里的超大 hint 触发 OOM
     hint = struct.unpack("<I", raw[4:8])[0]  # 首块头携带原始长度
-    for cap in (hint + 8, max(hint * 4 + 4096, 1 << 16), len(raw) * 32 + (1 << 16)):
-        src = ctypes.create_string_buffer(raw, len(raw))
-        dst = ctypes.create_string_buffer(cap)
+    cap = min(max(hint + 8, len(raw) * 2, 4096), max_cap)
+    src = ctypes.create_string_buffer(raw, len(raw))
+    while True:
+        try:
+            dst = ctypes.create_string_buffer(cap)
+        except MemoryError:
+            return None
         n = lib.compression_decode_buffer(dst, cap, src, len(raw), None, COMPRESSION_LZFSE)
-        if n:
+        # n == cap 说明缓冲区可能刚好装满（截断），必须放大重试；0 代表流损坏或不足。
+        if n and n < cap:
             return dst.raw[:n]
-    return None
+        if n == 0 or cap >= max_cap:
+            return None
+        cap = min(cap * 2, max_cap)
 
 
 def _is_usable_html(text: str) -> bool:

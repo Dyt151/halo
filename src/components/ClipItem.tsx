@@ -93,7 +93,7 @@ function Preview({ clip, keyword }: { clip: ClipItemType; keyword: string }) {
   // 重渲染（滚动/选中变化）都会重新解析一遍 DOM，500 张卡片下就是卡顿源。
   const safeHtml = useMemo(
     () =>
-      clip.content.kind === "text" && clip.content_type === "html"
+      clip.content.kind === "html" && !clip.content.value.startsWith("halo-enc:v1:")
         ? sanitizeHtml(clip.content.value)
         : "",
     [clip],
@@ -133,10 +133,18 @@ function Preview({ clip, keyword }: { clip: ClipItemType; keyword: string }) {
     );
   }
 
-  if (clip.content_type === "html" && clip.content.kind === "text") {
+  if (clip.content.kind === "html") {
+    const rawHtml = clip.content.value;
+    if (rawHtml.startsWith("halo-enc:v1:")) {
+      return (
+        <p className="line-clamp-[9] whitespace-pre-wrap break-words text-[12px]/[1.5] text-preview">
+          {clip.preview || "[已加密敏感内容]"}
+        </p>
+      );
+    }
     // text_preview = plain 时按纯文本展示（去掉标签），与设置项保持一致。
     if (textPreview === "plain") {
-      const plain = htmlToPlainText(clip.content.value) || clip.preview;
+      const plain = htmlToPlainText(rawHtml) || clip.preview;
       return (
         <p className="line-clamp-[9] whitespace-pre-wrap break-words text-[12px]/[1.5] text-preview">
           {keyword ? highlight(plain, keyword) : plain || "（空）"}
@@ -191,10 +199,11 @@ export default function ClipItem({
     }
   };
   useEffect(() => clearClickTimer, []);
-  // 文件/长文本才需要全文视图（短文本直接看得到全部）。
+  // 文件/长文本/富文本才需要全文视图（短文本直接看得到全部）。
   const canExpand =
     clip.content.kind === "files" ||
-    (clip.content.kind === "text" && clip.content.value.length > 160);
+    ((clip.content.kind === "text" || clip.content.kind === "html") &&
+      clip.content.value.length > 160);
 
   return (
     <>

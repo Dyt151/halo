@@ -11,11 +11,12 @@ pub enum SyncProviderKind {
     S3,
 }
 
-/// WebDAV 凭据（序列化存储；`password` 属敏感字段，运行时从配置读取）。
+/// WebDAV 凭据（`password` 永不序列化落盘，运行时从系统钥匙串补全）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SyncCredentials {
     pub url: String,
     pub username: String,
+    #[serde(default, skip_serializing)]
     pub password: String,
 }
 
@@ -32,8 +33,8 @@ pub struct SyncConfig {
     /// 端到端加密开关。
     #[serde(default)]
     pub encryption: bool,
-    /// E2E 加密口令（可选，为空表示未设置）。
-    #[serde(default)]
+    /// E2E 加密口令（永不序列化落盘，运行时从系统钥匙串补全）。
+    #[serde(default, skip_serializing)]
     pub passphrase: String,
     /// 同步远端文件名。
     #[serde(default = "default_sync_file")]
@@ -64,4 +65,3 @@ impl Default for SyncConfig {
         }
     }
 }
-

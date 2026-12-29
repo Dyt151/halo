@@ -17,13 +17,17 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #include <stdbool.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 extern void halo_native_log(const char *msg_utf8);
 extern void halo_snap_yield_adjacent_for_wide_window(int32_t owner_pid, double x, double y, double w, double h);
 
 static NSString *const kSystemSettingsBid = @"com.apple.systempreferences";
 static NSString *const kHaloBid           = @"com.halo.desktop";
+static NSString *const kPrefPaneBid       = @"com.halo.desktop.prefpane";
 
 typedef NS_ENUM(NSInteger, HaloMirrorDragMode) {
     HaloMirrorDragNone = 0,
@@ -34,6 +38,100 @@ typedef NS_ENUM(NSInteger, HaloMirrorDragMode) {
 
 static NSString *HaloPrefPanePath(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/PreferencePanes/Halo.prefPane"];
+}
+
+/// 加载 `~/Library/PreferencePanes/Halo.prefPane` 前的强制安全校验：
+/// 1. 路径归属与防符号链接逃逸 + 仅允许当前用户所有且不可组/全局写；
+/// 2. `SecStaticCodeCheckValidity` 校验代码签名完整性；
+/// 3. 要求签名标识匹配 `com.halo.desktop.prefpane`；
+/// 4. 若当前 `Halo.app` 具有非空 Team ID，严格要求 `.prefPane` 的 Team ID 一致（杜绝 TCC 提权加载第三方 bundle）。
+static BOOL HaloVerifyPrefPaneSignature(NSString *bundlePath) {
+    if (bundlePath.length == 0) return NO;
+    NSString *expectedDir = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/PreferencePanes"] stringByResolvingSymlinksInPath];
+    NSString *resolved = [bundlePath stringByResolvingSymlinksInPath];
+    if (![[resolved stringByDeletingLastPathComponent] isEqualToString:expectedDir]) {
+        halo_native_log("prefpane security: rejected symlink/path escape outside ~/Library/PreferencePanes");
+        return NO;
+    }
+
+    struct stat st;
+    if (lstat(bundlePath.fileSystemRepresentation, &st) != 0 || S_ISLNK(st.st_mode)) {
+        halo_native_log("prefpane security: rejected missing or symlinked prefPane");
+        return NO;
+    }
+    if (st.st_uid != geteuid() || (st.st_mode & 0022) != 0) {
+        halo_native_log("prefpane security: rejected unsafe ownership/permissions on Halo.prefPane");
+        return NO;
+    }
+
+    NSString *exePath = [resolved stringByAppendingPathComponent:@"Contents/MacOS/HaloPrefPane"];
+    struct stat exeSt;
+    if (lstat(exePath.fileSystemRepresentation, &exeSt) != 0 || S_ISLNK(exeSt.st_mode)
+        || exeSt.st_uid != geteuid() || (exeSt.st_mode & 0022) != 0) {
+        halo_native_log("prefpane security: rejected unsafe executable inside Halo.prefPane");
+        return NO;
+    }
+
+    SecStaticCodeRef paneCode = NULL;
+    NSURL *url = [NSURL fileURLWithPath:resolved];
+    OSStatus status = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &paneCode);
+    if (status != errSecSuccess || !paneCode) {
+        halo_native_log("prefpane security: SecStaticCodeCreateWithPath failed");
+        return NO;
+    }
+
+    status = SecStaticCodeCheckValidity(paneCode, kSecCSStrictValidate, NULL);
+    if (status != errSecSuccess) {
+        CFRelease(paneCode);
+        halo_native_log("prefpane security: code signature validation failed");
+        return NO;
+    }
+
+    CFDictionaryRef paneInfo = NULL;
+    status = SecCodeCopySigningInformation(paneCode, kSecCSSigningInformation, &paneInfo);
+    CFRelease(paneCode);
+    if (status != errSecSuccess || !paneInfo) {
+        halo_native_log("prefpane security: failed to inspect signing information");
+        return NO;
+    }
+
+    NSDictionary *paneDict = (__bridge_transfer NSDictionary *)paneInfo;
+    NSString *paneId = paneDict[(__bridge NSString *)kSecCodeInfoIdentifier];
+    NSString *paneTeam = paneDict[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
+    if (![paneId isKindOfClass:[NSString class]] || ![paneId isEqualToString:kPrefPaneBid]) {
+        halo_native_log("prefpane security: bundle signing identifier mismatch");
+        return NO;
+    }
+
+    // 读取宿主 Halo.app 自身的 Team ID：正式签名下必须完全一致；ad-hoc 本地开发构建则要求同样无第三方 Team 混装。
+    NSString *selfTeam = nil;
+    SecCodeRef selfCode = NULL;
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) == errSecSuccess && selfCode) {
+        SecStaticCodeRef selfStatic = NULL;
+        if (SecCodeCopyStaticCode(selfCode, kSecCSDefaultFlags, &selfStatic) == errSecSuccess && selfStatic) {
+            CFDictionaryRef selfInfo = NULL;
+            if (SecCodeCopySigningInformation(selfStatic, kSecCSSigningInformation, &selfInfo) == errSecSuccess && selfInfo) {
+                NSDictionary *selfDict = (__bridge_transfer NSDictionary *)selfInfo;
+                id t = selfDict[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
+                if ([t isKindOfClass:[NSString class]] && ((NSString *)t).length > 0) {
+                    selfTeam = (NSString *)t;
+                }
+            }
+            CFRelease(selfStatic);
+        }
+        CFRelease(selfCode);
+    }
+
+    if (selfTeam.length > 0) {
+        if (![paneTeam isKindOfClass:[NSString class]] || ![paneTeam isEqualToString:selfTeam]) {
+            halo_native_log("prefpane security: Team ID mismatch with Halo.app, refusing dynamic load");
+            return NO;
+        }
+    } else if ([paneTeam isKindOfClass:[NSString class]] && paneTeam.length > 0) {
+        halo_native_log("prefpane security: ad-hoc Halo.app refusing third-party Team ID prefpane");
+        return NO;
+    }
+    return YES;
 }
 
 static NSString *HaloPrefPaneState(void) {
@@ -51,6 +149,7 @@ static void HaloClearPrefPaneState(void) {
 
 static NSString *PrefHealAXStr(AXUIElementRef el, CFStringRef attr) {
     if (!el) return @"";
+    AXUIElementSetMessagingTimeout(el, 0.25f);
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) return @"";
     NSString *res = @"";
@@ -63,6 +162,7 @@ static NSString *PrefHealAXStr(AXUIElementRef el, CFStringRef attr) {
 
 static BOOL PrefHealAXRect(AXUIElementRef el, CGRect *outRect) {
     if (!el || !outRect) return NO;
+    AXUIElementSetMessagingTimeout(el, 0.25f);
     CFTypeRef pv = NULL, sv = NULL;
     CGPoint pt = CGPointZero;
     CGSize sz = CGSizeZero;
@@ -79,6 +179,7 @@ static BOOL PrefHealAXRect(AXUIElementRef el, CGRect *outRect) {
 
 static BOOL PrefHealFindRightScrollArea(AXUIElementRef el, CGRect winRect, int depth, CGRect *outBox, NSUInteger *outChildCount) {
     if (!el || depth > 8) return NO;
+    AXUIElementSetMessagingTimeout(el, 0.25f);
     NSString *role = PrefHealAXStr(el, kAXRoleAttribute);
     if ([role isEqualToString:@"AXOutline"]) return NO;
 
@@ -284,6 +385,7 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
     NSTimer *_stateWatchTimer;
     id _fallbackClickMonitor;
     CGRect _lastYieldedRect;
+    CFTimeInterval _emptyRightSince;
 }
 
 + (instancetype)shared {
@@ -448,6 +550,10 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
     }
 
     if (type == kCGEventLeftMouseDragged) {
+        // 非拖窗/非缩放的普通拖拽（如点击设置项或在其它窗口划选）直接放行，避免 1000Hz 查 CGWindowList。
+        if (_dragMode == HaloMirrorDragNone) {
+            return;
+        }
         _lastHIDDragTime = CACurrentMediaTime();
         [self wakeDisplayLink];
 
@@ -490,7 +596,7 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
             return;
         }
 
-        // 缩放或其它拖窗方式：直接走 0.16ms 单窗查询
+        // 仅在确认的 HaloMirrorDragResize 期间走单窗查询
         [self fastSyncGeometryNow];
         return;
     }
@@ -752,6 +858,9 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
     if (!_factoryClass) {
         NSString *path = HaloPrefPanePath();
         if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return NO;
+        if (!HaloVerifyPrefPaneSignature(path)) {
+            return NO;
+        }
         _prefBundle = [NSBundle bundleWithPath:path];
         NSError *err = nil;
         if (![_prefBundle loadAndReturnError:&err]) {
@@ -834,6 +943,7 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
     [self stopDisplayLink];
     _lastAppliedFrame = NSZeroRect;
     _ssWindowID = kCGNullWindowID;
+    _emptyRightSince = 0;
     if (!_mirrorShown) return;
     _mirrorShown = NO;
     if (_factoryClass && _settingsView) {
@@ -870,9 +980,13 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
 
     AXUIElementRef appEl = _observedApp ?: AXUIElementCreateApplication(ss.processIdentifier);
     BOOL releaseApp = (_observedApp == NULL);
+    if (appEl) {
+        // 限制跨进程 AX IPC 超时为 0.25s，防止 System Settings 卡顿时冻结主线程 6 秒。
+        AXUIElementSetMessagingTimeout(appEl, 0.25f);
+    }
     CFTypeRef winVal = NULL;
-    AXError wErr = AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &winVal);
-    if (wErr != kAXErrorSuccess || !winVal) {
+    AXError wErr = appEl ? AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &winVal) : kAXErrorFailure;
+    if (appEl && (wErr != kAXErrorSuccess || !winVal)) {
         wErr = AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute, &winVal);
     }
     if (releaseApp && appEl) CFRelease(appEl);
@@ -883,6 +997,7 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
     }
 
     AXUIElementRef winEl = (AXUIElementRef)winVal;
+    AXUIElementSetMessagingTimeout(winEl, 0.25f);
     NSString *title = PrefHealAXStr(winEl, kAXTitleAttribute);
     if (![title isEqualToString:@"Halo"]) {
         CFRelease(winEl);
@@ -911,15 +1026,29 @@ static CGEventRef HaloMirrorHIDTapCallback(CGEventTapProxy proxy, CGEventType ty
 
     NSString *st = HaloPrefPaneState();
     if ([st isEqualToString:@"active"] && foundScroll && rightChildren > 0) {
+        _emptyRightSince = 0;
         [self hideMirror];
         return;
     }
     if (foundScroll && rightChildren > 0 && !_mirrorShown) {
+        _emptyRightSince = 0;
         return;
     }
     if (![st isEqualToString:@"unselected"] && rightChildren > 0) {
+        _emptyRightSince = 0;
         [self hideMirror];
         return;
+    }
+    // 首次进入 Halo 页时 legacyLoader 远程视图通常需要 200~400ms 加载，未进入 unselected 时等待宽限期，避免提前挂镜像导致双实例闪烁。
+    if (![st isEqualToString:@"unselected"] && !_mirrorShown) {
+        CFTimeInterval now = CACurrentMediaTime();
+        if (_emptyRightSince == 0) {
+            _emptyRightSince = now;
+            return;
+        }
+        if ((now - _emptyRightSince) < 0.45) {
+            return;
+        }
     }
 
     if (_ssWindowID == kCGNullWindowID) {

@@ -17,9 +17,14 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$HOME/.halo/**",
-          "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Halo/**",
-          "$HOME/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/Halo/**"
+          "$HOME/.halo/data/files/**",
+          "$HOME/.halo/data/icons/**",
+          "$HOME/.halo/pins/**",
+          "$HOME/.halo/notch-shelf/**",
+          "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Halo/vault/files/**",
+          "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Halo/vault/icons/**",
+          "$HOME/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/Halo/vault/files/**",
+          "$HOME/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/Halo/vault/icons/**"
         ]
       }
     }

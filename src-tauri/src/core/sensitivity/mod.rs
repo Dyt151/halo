@@ -49,43 +49,81 @@ impl SensitivityDetector {
 
     fn detect_text(text: &str) -> SensitivityResult {
         let trimmed = text.trim();
-        // 过长的文本（如代码、段落）大概率不是单个密码/token。
-        let short = trimmed.len() <= 400;
+        if trimmed.is_empty() || trimmed.len() > 64 * 1024 {
+            return SensitivityResult::clean();
+        }
+        let lower = trimmed.to_lowercase();
 
-        if short {
-            let lower = trimmed.to_lowercase();
-
-            // 明确的密钥/token 前缀与敏感词（含中文常见写法；策略默认是
-            // 「入库并标记」，误报只会多打一个标记，不会丢内容）。
-            const PREFIXES: &[&str] = &[
-                "eyj",                      // JWT
-                "ghp_", "gho_", "ghs_",     // GitHub token
-                "xoxb-", "xoxp-", "xoxa-", // Slack token
-                "akia", "asia",             // AWS access key
-                "sk-",                      // OpenAI/常见 API key
-                "-----begin ",              // PEM 私钥
-                "ssh-rsa ", "ssh-ed25519 ", "ssh-dss ",
-                "gpg-", "password", "passwd", "pwd", "secret", "token",
-                "密码", "口令", "密钥", "令牌", "私钥",
-            ];
-            for prefix in PREFIXES {
-                if lower.starts_with(prefix) || lower.contains(prefix) {
-                    return SensitivityResult::flagged(format!("matched pattern: {prefix}"));
-                }
+        // 1. 高置信度密钥/私钥/令牌特征（不受 400 字节上限限制，确保 2048/4096-bit PEM 私钥、SSH 公私钥、长 JWT 都能检出）。
+        if lower.contains("-----begin ") && lower.contains("private key-----") {
+            return SensitivityResult::flagged("matched pattern: pem private key");
+        }
+        const STRONG_PREFIXES: &[&str] = &[
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "ghu_",
+            "github_pat_", // GitHub token
+            "xoxb-",
+            "xoxp-",
+            "xoxa-",
+            "xoxr-", // Slack token
+            "ssh-rsa ",
+            "ssh-ed25519 ",
+            "ssh-dss ",
+            "-----begin openssh private key-----",
+            "-----begin pgp private key block-----",
+        ];
+        for prefix in STRONG_PREFIXES {
+            if lower.contains(prefix) {
+                return SensitivityResult::flagged(format!("matched pattern: {prefix}"));
             }
+        }
+        // AWS Access Key ID: AKIA/ASIA + 16 位大写字母数字。
+        if has_aws_access_key(trimmed) {
+            return SensitivityResult::flagged("matched pattern: aws access key");
+        }
+        // OpenAI / 常见 `sk-` API Key（要求后接足够长度的 token 字符，避免误伤普通连字符词）。
+        if has_sk_api_key(trimmed) {
+            return SensitivityResult::flagged("matched pattern: sk- api key");
+        }
+        // JWT（三段 base64url 且以 `eyJ` 开头，允许超过 400 字节的 OIDC/OAuth token）。
+        if looks_like_jwt(trimmed) {
+            return SensitivityResult::flagged("matched pattern: jwt");
+        }
 
-            // 形如 key=value 且 key 命中敏感词（兼容 `=`、中文冒号、英文冒号）。
-            for line in trimmed.lines().take(20) {
-                let Some((k, v)) = split_pair(line) else { continue };
+        // 2. 结构化凭据键值对（`key=value` / `key: value` / `key：value`），避免用裸词 contains 误杀
+        //    普通日常文本与命令（如 `pwd`、`Forgot password`、`JWT token 文档`）。
+        if trimmed.len() <= 2048 {
+            for line in trimmed.lines().take(30) {
+                let Some((k, v)) = split_pair(line) else {
+                    continue;
+                };
                 let k = k.trim().to_lowercase();
                 let v = v.trim();
+                // 键名过长通常是自然语言句子（含冒号），不是配置文件或凭据项。
+                if k.is_empty() || k.len() > 40 || v.is_empty() {
+                    continue;
+                }
                 let key_hit = [
-                    "password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
-                    "access_key", "密码", "口令", "密钥",
+                    "password",
+                    "passwd",
+                    "pwd",
+                    "secret",
+                    "token",
+                    "api_key",
+                    "apikey",
+                    "access_key",
+                    "private_key",
+                    "密码",
+                    "口令",
+                    "密钥",
+                    "令牌",
+                    "私钥",
                 ]
                 .iter()
                 .any(|kw| k.contains(kw));
-                if key_hit && !v.is_empty() {
+                if key_hit {
                     return SensitivityResult::flagged(format!("credential pair: {k}=..."));
                 }
             }
@@ -93,6 +131,58 @@ impl SensitivityDetector {
 
         SensitivityResult::clean()
     }
+}
+
+fn has_aws_access_key(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 20 {
+        if (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA")
+            && bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_sk_api_key(text: &str) -> bool {
+    text.split_whitespace().any(|tok| {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        if let Some(rest) = cleaned.strip_prefix("sk-") {
+            rest.len() >= 20
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        } else {
+            false
+        }
+    })
+}
+
+fn looks_like_jwt(text: &str) -> bool {
+    text.split_whitespace().any(|tok| {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+        if !cleaned.starts_with("eyJ") || cleaned.len() < 36 {
+            return false;
+        }
+        let mut parts = cleaned.split('.');
+        let (Some(a), Some(b), Some(c), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let is_b64url = |s: &str| {
+            s.len() >= 8
+                && s.bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' || ch == b'=')
+        };
+        is_b64url(a) && is_b64url(b) && is_b64url(c)
+    })
 }
 
 /// 按优先级切分 `key=value` / `key：value` / `key: value`。

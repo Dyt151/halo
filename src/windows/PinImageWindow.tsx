@@ -186,8 +186,8 @@ export default function PinImageWindow() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [applyScale, closeSelf, copyContent]);
 
-  const onWheel = useCallback(
-    (e: React.WheelEvent) => {
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
       const p = payloadRef.current;
       // 文字便签内容较长时保留原生滚轮上下滚动，按住 ⌘/Ctrl 滚轮才缩放窗口。
       if (p?.kind === "text" && !(e.metaKey || e.ctrlKey)) {
@@ -200,9 +200,10 @@ export default function PinImageWindow() {
       const clampedDelta = Math.max(-45, Math.min(45, -rawDelta));
       const factor = Math.exp(clampedDelta * 0.0032);
       applyScale(scaleRef.current * factor);
-    },
-    [applyScale],
-  );
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
+  }, [applyScale]);
 
   const onMouseDown = useCallback((e: React.MouseEvent) => {
     if (e.button !== 0) return;
@@ -238,7 +239,6 @@ export default function PinImageWindow() {
         if (isText && target?.closest("[data-pin-text-body='true']")) return;
         closeSelf();
       }}
-      onWheel={onWheel}
       onContextMenu={(e) => e.preventDefault()}
     >
       {isText ? (

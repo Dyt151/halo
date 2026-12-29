@@ -32,7 +32,10 @@ use crate::core::statusbar::ChargeToFullState;
 const KNOWN_LIMITS: [i64; 4] = [80, 85, 90, 95];
 
 fn c_string(buf: &[c_char]) -> Option<String> {
-    let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().trim().to_string();
+    let text = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .to_string();
     if text.is_empty() {
         None
     } else {
@@ -77,7 +80,9 @@ fn write_call(result: c_int, buf: &[c_char]) -> Result<(), String> {
 pub fn charge_to_full() -> Result<(), String> {
     let before = state();
     if !before.available {
-        return Err(before.error.unwrap_or_else(|| "这台 Mac 不支持充电上限控制".to_string()));
+        return Err(before
+            .error
+            .unwrap_or_else(|| "这台 Mac 不支持充电上限控制".to_string()));
     }
     if !before.has_active_limit {
         return Err("当前没有生效的充电上限".to_string());
@@ -123,7 +128,10 @@ fn save_session(limit: i64) {
 fn load_session() -> Option<i64> {
     let text = std::fs::read_to_string(session_path()).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("limit")?.as_i64().filter(|v| KNOWN_LIMITS.contains(v))
+    value
+        .get("limit")?
+        .as_i64()
+        .filter(|v| KNOWN_LIMITS.contains(v))
 }
 
 fn clear_session() {

@@ -167,6 +167,9 @@ export function htmlToPlainText(html: string): string {
   if (!html) return "";
   if (!html.includes("<")) return html;
   const doc = new DOMParser().parseFromString(html, "text/html");
+  for (const el of Array.from(doc.body.querySelectorAll("script,style,template,noscript,iframe"))) {
+    el.remove();
+  }
   // block 级元素之间补换行，否则整段文字会粘成一行。
   for (const el of Array.from(doc.body.querySelectorAll("p,div,li,tr,br,h1,h2,h3,h4,h5,h6"))) {
     el.appendChild(doc.createTextNode("\n"));

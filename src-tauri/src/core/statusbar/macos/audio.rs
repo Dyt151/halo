@@ -136,6 +136,8 @@ fn device_ids() -> Vec<u32> {
     if status != 0 {
         return Vec::new();
     }
+    // 第二次调用回写的 size 可能比第一次小：按实际字节数截断，避免读到未填的零尾巴。
+    ids.truncate(size as usize / std::mem::size_of::<u32>());
     ids.retain(|id| *id != 0);
     ids
 }
@@ -152,7 +154,8 @@ fn has_streams(id: AudioObjectID, scope: u32) -> bool {
     if status != 0 || size < 4 || size > 4096 {
         return false;
     }
-    let mut raw = vec![0u8; size as usize];
+    // AudioBufferList 含 void *mData，64 位下需 8 字节对齐：用 u64 词组分配。
+    let mut raw = vec![0u64; (size as usize).div_ceil(8)];
     let status = unsafe {
         AudioObjectGetPropertyData(
             id,
@@ -166,7 +169,8 @@ fn has_streams(id: AudioObjectID, scope: u32) -> bool {
     if status != 0 || size < 4 {
         return false;
     }
-    u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]) > 0
+    let num_buffers = unsafe { *(raw.as_ptr() as *const u32) };
+    num_buffers > 0
 }
 
 fn device_name(id: AudioObjectID) -> String {

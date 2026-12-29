@@ -157,8 +157,14 @@ fn top_indicator_layout() -> IndicatorLayout {
         .unwrap_or(BOLT_HEIGHT * TEXT_SCALE);
     let indicator = target / BOLT_HEIGHT;
     let grow = |value: f64, pivot: f64| pivot + (value - pivot) * indicator;
-    let (min_x, max_x) = (grow(BOLT_MIN_X, BOLT_PIVOT_X), grow(BOLT_MAX_X, BOLT_PIVOT_X));
-    let (min_y, max_y) = (grow(BOLT_MIN_Y, BOLT_PIVOT_Y), grow(BOLT_MAX_Y, BOLT_PIVOT_Y));
+    let (min_x, max_x) = (
+        grow(BOLT_MIN_X, BOLT_PIVOT_X),
+        grow(BOLT_MAX_X, BOLT_PIVOT_X),
+    );
+    let (min_y, max_y) = (
+        grow(BOLT_MIN_Y, BOLT_PIVOT_Y),
+        grow(BOLT_MAX_Y, BOLT_PIVOT_Y),
+    );
     IndicatorLayout {
         target,
         center_x: (min_x + max_x) / 2.0,
@@ -281,12 +287,7 @@ pub(super) fn draw_plug(ctx: &CGContext, palette: &Palette) {
     let box_h = layout.target * PLUG_HEIGHT_SCALE;
     let box_w = box_h * PLUG_BOX_ASPECT;
     let top = layout.center_y - box_h / 2.0;
-    let at = |(u, v): (f64, f64)| {
-        (
-            layout.center_x + (u - 0.5) * box_w,
-            top + v * box_h,
-        )
-    };
+    let at = |(u, v): (f64, f64)| (layout.center_x + (u - 0.5) * box_w, top + v * box_h);
     set_ink(ctx, palette, palette.ink, 1.0);
     let mut p = Path::new(ctx);
     let (x0, y0) = at(PLUG_INK[0]);
@@ -298,4 +299,3 @@ pub(super) fn draw_plug(ctx: &CGContext, palette: &Palette) {
     p.close();
     ctx.fill_path();
 }
-

@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
 use crate::lock_ext::LockExt;
+use serde::{Deserialize, Serialize};
 
 /// 模块可声明/被授权的系统能力。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

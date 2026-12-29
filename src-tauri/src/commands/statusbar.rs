@@ -44,7 +44,12 @@ pub async fn statusbar_state(app: AppHandle) -> statusbar::StatusBarState {
         .unwrap_or_default(),
         Err(_) => statusbar::InputSources::default(),
     };
-    statusbar::snapshot(sources)
+    // snapshot 要跑 system_profiler（1 秒以上），不能占 async worker。
+    match tauri::async_runtime::spawn_blocking(move || statusbar::snapshot(sources)).await {
+        Ok(state) => state,
+        // 读数线程 panic 时退回无输入法列表的同步读数，保证面板有数据可画。
+        Err(_) => statusbar::snapshot(statusbar::InputSources::default()),
+    }
 }
 
 /// 设置页的菜单栏图标预览（轻量读数，不走 `system_profiler`）。
@@ -53,27 +58,44 @@ pub async fn statusbar_state(app: AppHandle) -> statusbar::StatusBarState {
 /// `'static`，借用的 State 过不了这条约束。
 #[tauri::command]
 pub async fn statusbar_glyph_preview(app: AppHandle) -> statusbar::tray::Preview {
-    let options = app.state::<AppState>().config.get().statusbar.glyph_options();
+    let options = app
+        .state::<AppState>()
+        .config
+        .get()
+        .statusbar
+        .glyph_options();
     statusbar::tray::preview(&options)
 }
 
 #[tauri::command]
-pub fn statusbar_set_volume(scope: String, volume: f64) -> CommandResult<()> {
+pub async fn statusbar_set_volume(scope: String, volume: f64) -> CommandResult<()> {
     let scope = parse_scope(&scope)?;
     statusbar::note_self_volume_write(scope, volume);
-    after_change(statusbar::set_volume(scope, volume).map_err(system_error))
+    tauri::async_runtime::spawn_blocking(move || {
+        after_change(statusbar::set_volume(scope, volume).map_err(system_error))
+    })
+    .await
+    .map_err(|e| system_error(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn statusbar_set_mute(scope: String, muted: bool) -> CommandResult<()> {
+pub async fn statusbar_set_mute(scope: String, muted: bool) -> CommandResult<()> {
     let scope = parse_scope(&scope)?;
-    after_change(statusbar::set_muted(scope, muted).map_err(system_error))
+    tauri::async_runtime::spawn_blocking(move || {
+        after_change(statusbar::set_muted(scope, muted).map_err(system_error))
+    })
+    .await
+    .map_err(|e| system_error(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn statusbar_set_default_device(scope: String, device_id: u32) -> CommandResult<()> {
+pub async fn statusbar_set_default_device(scope: String, device_id: u32) -> CommandResult<()> {
     let scope = parse_scope(&scope)?;
-    after_change(statusbar::set_default_audio(scope, device_id).map_err(system_error))
+    tauri::async_runtime::spawn_blocking(move || {
+        after_change(statusbar::set_default_audio(scope, device_id).map_err(system_error))
+    })
+    .await
+    .map_err(|e| system_error(e.to_string()))?
 }
 
 #[tauri::command]
@@ -87,20 +109,32 @@ pub fn statusbar_select_input_source(id: String) -> CommandResult<()> {
 /// 只是起一个进程，不碰 TIS/TSM，所以放到主线程外等它退出，面板不会卡顿。
 #[tauri::command]
 pub async fn statusbar_open_ime_settings(path: String) -> CommandResult<()> {
-    statusbar::open_ime_settings(&path).map_err(system_error)
+    tauri::async_runtime::spawn_blocking(move || {
+        statusbar::open_ime_settings(&path).map_err(system_error)
+    })
+    .await
+    .map_err(|e| system_error(e.to_string()))?
 }
 
 /// Wi-Fi 开关。
 #[tauri::command]
-pub fn statusbar_set_wifi(enabled: bool) -> CommandResult<()> {
-    after_change(statusbar::set_wifi(enabled).map_err(system_error))
+pub async fn statusbar_set_wifi(enabled: bool) -> CommandResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        after_change(statusbar::set_wifi(enabled).map_err(system_error))
+    })
+    .await
+    .map_err(|e| system_error(e.to_string()))?
 }
 
 /// 蓝牙开关。同样避开主线程：这是 IOBluetooth 调用，和上面那条读数共用一套
 /// 框架内部的一次性初始化。
 #[tauri::command]
 pub async fn statusbar_set_bluetooth(enabled: bool) -> CommandResult<()> {
-    after_change(statusbar::set_bluetooth(enabled).map_err(system_error))
+    tauri::async_runtime::spawn_blocking(move || {
+        after_change(statusbar::set_bluetooth(enabled).map_err(system_error))
+    })
+    .await
+    .map_err(|e| system_error(e.to_string()))?
 }
 
 /// 申请定位权限：macOS 14.4+ 只有授权后才返回 Wi-Fi 名称。

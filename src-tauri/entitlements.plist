@@ -16,5 +16,8 @@
 <dict>
     <key>com.apple.security.automation.apple-events</key>
     <true/>
+    <!-- Wi-Fi SSID 读取需要定位权限（CoreWLAN），hardened runtime 下必须声明。 -->
+    <key>com.apple.security.personal-information.location</key>
+    <true/>
 </dict>
 </plist>

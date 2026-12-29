@@ -1,6 +1,8 @@
+import { useEffect, useRef } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { fileBasename, formatRelativeTime, formatSize, typeLabel } from "../lib/format";
 import type { ClipItem as ClipItemType } from "../lib/types";
+import { useClipStore } from "../store/useClipStore";
 import { CardIconBtn, cx, Kbd } from "./ui";
 
 interface Props {
@@ -88,13 +90,24 @@ export default function ClipRow({
   onContextMenu,
   onOpenDetail,
 }: Props) {
+  const pasteOnSingleClick = useClipStore((s) => s.config?.paste_on_single_click) ?? false;
+  const clickTimer = useRef<number | null>(null);
+  const clearClickTimer = () => {
+    if (clickTimer.current !== null) {
+      window.clearTimeout(clickTimer.current);
+      clickTimer.current = null;
+    }
+  };
+  useEffect(() => clearClickTimer, []);
+
   const title = rowTitle(clip);
   const imgDims =
     clip.content.kind === "image" ? `${clip.content.value.width}×${clip.content.value.height}` : null;
   const meta = [typeLabel(clip.content_type), imgDims, clip.source_app ?? "未知来源"]
     .filter(Boolean)
     .join(" · ");
-  const canPinToScreen = clip.content.kind === "image" || clip.content.kind === "text";
+  const canPinToScreen =
+    clip.content.kind === "image" || clip.content.kind === "text" || clip.content.kind === "html";
 
   return (
     <div
@@ -105,9 +118,22 @@ export default function ClipRow({
       title={title}
       onContextMenu={onContextMenu}
       onClick={(e) => {
-        if (e.detail === 1) onCopy();
+        if (pasteOnSingleClick) {
+          if (e.detail <= 1) onPaste();
+          return;
+        }
+        clearClickTimer();
+        if (e.detail <= 1) {
+          clickTimer.current = window.setTimeout(() => {
+            clickTimer.current = null;
+            onCopy();
+          }, 220);
+        }
       }}
-      onDoubleClick={onPaste}
+      onDoubleClick={() => {
+        clearClickTimer();
+        if (!pasteOnSingleClick) onPaste();
+      }}
       className={cx(
         "group relative flex h-11 w-full cursor-default items-center gap-2.5 rounded-[6px] px-2",
         "transition-colors duration-120 ease-out-soft",

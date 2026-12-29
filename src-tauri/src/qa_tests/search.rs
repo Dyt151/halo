@@ -98,7 +98,10 @@ fn build_query_short_keyword_uses_like_fallback() {
         offset: 0,
     };
     let (sql, params) = build_query(&q);
-    assert!(!sql.contains("clips_fts MATCH ?"), "2 字词不走 trigram FTS: {sql}");
+    assert!(
+        !sql.contains("clips_fts MATCH ?"),
+        "2 字词不走 trigram FTS: {sql}"
+    );
     assert!(sql.contains("LIKE ? ESCAPE"), "短词应走 LIKE 兜底: {sql}");
     assert_eq!(params.len(), 2);
 }

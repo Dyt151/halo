@@ -224,13 +224,17 @@ export const api = {
    * `includeFiles` 默认 true：把图片一并复制进包，迁移到新机后用得上。
    */
   exportData: (destDir: string, includeFiles = true) =>
-    invoke<ExportResult>("export_data", { destDir, includeFiles }),
+    invoke<ExportResult>("export_data", {
+      input: { dest_dir: destDir, include_files: includeFiles },
+    }),
   /**
    * 从导出包恢复历史（可选恢复配置）。`path` 为包目录或包内 backup.json。
    * 导入是幂等的（按 hash 去重），可重复跑补齐遗漏。
    */
   importData: (path: string, restoreConfig = false) =>
-    invoke<ImportResult>("import_data", { path, restoreConfig }),
+    invoke<ImportResult>("import_data", {
+      input: { path, restore_config: restoreConfig },
+    }),
 
   listModules: () => invoke<ModuleRecord[]>("list_modules"),
   installModule: (path: string) => invoke<ModuleManifest>("install_module", { path }),

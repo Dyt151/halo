@@ -145,6 +145,7 @@ static STPowerUIRuntime STLoadRuntime(void) {
     static STPowerUIRuntime runtime;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+      @try {
         runtime.reason = STPowerUIChargeAvailabilityReasonUnsupportedSystem;
         if (!STPlatformSupported()) return;
 
@@ -171,6 +172,10 @@ static STPowerUIRuntime STLoadRuntime(void) {
 #else
         runtime.reason = STPowerUIChargeAvailabilityReasonUnsupportedArchitecture;
 #endif
+      } @catch (NSException *exception) {
+        runtime.clientClass = Nil;
+        runtime.reason = STPowerUIChargeAvailabilityReasonAPIUnavailable;
+      }
     });
     return runtime;
 }
@@ -179,7 +184,7 @@ static id<STPowerUIChargeClient> _Nullable STCreateClient(STPowerUIRuntime runti
     if (runtime.clientClass == Nil) return nil;
     @try {
         return [(id<STPowerUIChargeClient>)[runtime.clientClass alloc]
-            initWithClientName:@"Status Trio"];
+            initWithClientName:@"Halo"];
     } @catch (NSException *exception) {
         return nil;
     }
@@ -249,7 +254,13 @@ static STPowerUIChargeState *STReadState(
             NSArray<NSNumber *> *reportedLimits =
                 [client availableChargeLimitsWithError:&availableError];
             if ([reportedLimits isKindOfClass:[NSArray class]]) {
-                availableLimits = reportedLimits;
+                NSMutableArray<NSNumber *> *filtered = [NSMutableArray array];
+                for (id entry in reportedLimits) {
+                    if ([entry isKindOfClass:[NSNumber class]]) {
+                        [filtered addObject:entry];
+                    }
+                }
+                availableLimits = filtered;
             }
         }
         uiSucceeded = [client smartChargingUIState:&uiState
@@ -294,7 +305,16 @@ static STPowerUIChargeWriteResult *STRestoreChargeLimit(
                      errorMessage:@"The requested charge limit is not supported."];
         }
 
-        STPowerUIChargeState *before = STReadState(client, NULL);
+        NSString *readFailure = nil;
+        STPowerUIChargeState *before = STReadState(client, &readFailure);
+        // 读不到当前状态就无法做下面的防覆盖校验（可能覆盖用户/其他 App
+        // 新设的上限），此时必须失败而不是盲写；用户可重试或去系统设置恢复。
+        if (!before.validState) {
+            return [[STPowerUIChargeWriteResult alloc]
+                initWithSucceeded:NO
+                     errorMessage:readFailure
+                        ?: @"PowerUI could not read the current charge limit."];
+        }
         // 100% is "no limit", not a limit PowerUI has to offer in its list.
         BOOL supported = (limit == 100)
             || (before.availableChargeLimits.count > 0
@@ -419,7 +439,7 @@ static STPowerUIChargeWriteResult *STRestoreChargeLimit(
         _validState = validState;
         _mclEnabledRawValue = mclEnabledRawValue;
         _mclLimit = mclLimit;
-        _availableChargeLimits = [availableChargeLimits copy];
+        _availableChargeLimits = [availableChargeLimits copy] ?: @[];
         _chargingOverrideAllowed = chargingOverrideAllowed;
         _errorMessage = [errorMessage copy];
     }

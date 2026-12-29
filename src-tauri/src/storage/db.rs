@@ -95,11 +95,12 @@ fn open_once(path: &Path) -> CommandResult<Connection> {
     let mut conn = Connection::open(path)?;
     conn.execute_batch(
         r#"
+        -- busy_timeout 必须最先设：journal_mode=WAL 本身就要拿写锁，
+        -- 多连接并发打开时没超时会立刻报 database is locked。
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
         PRAGMA synchronous = NORMAL;
-        -- 多连接同时写时等锁，而不是立刻报 database is locked。
-        PRAGMA busy_timeout = 5000;
         "#,
     )?;
     migrations()
