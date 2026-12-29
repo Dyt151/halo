@@ -142,7 +142,13 @@ fn apple_layout_label(normalized_id: &str) -> Option<String> {
 const SETTINGS_MARKERS: [&str; 4] = ["setting", "preference", "config", "setup"];
 
 /// 这些子目录里可能藏着设置 App（微信输入法就放在 `Contents/MacOS` 里）。
-const SETTINGS_DIRS: [&str; 5] = ["MacOS", "Helpers", "Applications", "Resources", "XPCServices"];
+const SETTINGS_DIRS: [&str; 5] = [
+    "MacOS",
+    "Helpers",
+    "Applications",
+    "Resources",
+    "XPCServices",
+];
 
 /// bundle id → 设置 App 路径；找不到也缓存 `None`，免得每次快照都扫盘。
 static SETTINGS_APPS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
@@ -157,9 +163,7 @@ pub fn settings_app(bundle_id: &str) -> Option<String> {
         return hit.clone();
     }
     let found = unsafe { bundle_path(bundle_id) }.and_then(|bundle| find_settings_app(&bundle));
-    cache
-        .lock_ok()
-        .insert(bundle_id.to_string(), found.clone());
+    cache.lock_ok().insert(bundle_id.to_string(), found.clone());
     found
 }
 
@@ -168,7 +172,8 @@ unsafe fn bundle_path(bundle_id: &str) -> Option<PathBuf> {
     let cf_id = cf::cfstr(bundle_id)?;
     let result = (|| {
         let class = objc2::runtime::AnyClass::get("NSBundle")?;
-        let bundle: *mut AnyObject = msg_send![class, bundleWithIdentifier: cf_id as *mut AnyObject];
+        let bundle: *mut AnyObject =
+            msg_send![class, bundleWithIdentifier: cf_id as *mut AnyObject];
         if bundle.is_null() {
             return None;
         }
@@ -211,8 +216,8 @@ pub fn open_settings_app(path: &str) -> Result<(), String> {
     {
         return Err("找不到该输入法的设置程序".to_string());
     }
-    let canonical = std::fs::canonicalize(raw)
-        .map_err(|_| "找不到该输入法的设置程序".to_string())?;
+    let canonical =
+        std::fs::canonicalize(raw).map_err(|_| "找不到该输入法的设置程序".to_string())?;
     if !canonical.is_dir() || canonical.extension().and_then(|e| e.to_str()) != Some("app") {
         return Err("找不到该输入法的设置程序".to_string());
     }
@@ -239,9 +244,9 @@ pub fn open_settings_app(path: &str) -> Result<(), String> {
         .get()
         .and_then(|m| {
             m.lock().ok().map(|map| {
-                map.values().flatten().any(|cached| {
-                    std::fs::canonicalize(cached).ok().as_ref() == Some(&canonical)
-                })
+                map.values()
+                    .flatten()
+                    .any(|cached| std::fs::canonicalize(cached).ok().as_ref() == Some(&canonical))
             })
         })
         .unwrap_or(false);
@@ -613,7 +618,12 @@ mod tests {
         // 英文本地化下 SCIM 两条中文规则都不命中，退回显示名首字母——这是正版行为，
         // 不能因为第三方输入法改了牌子就顺手改掉。
         assert_eq!(
-            short_label("com.apple.inputmethod.SCIM.ITABC", "Pinyin – Simplified", &[]).as_deref(),
+            short_label(
+                "com.apple.inputmethod.SCIM.ITABC",
+                "Pinyin – Simplified",
+                &[]
+            )
+            .as_deref(),
             Some("P")
         );
         assert_eq!(

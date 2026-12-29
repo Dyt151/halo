@@ -127,9 +127,7 @@ pub fn import(
     for clip in file.clips {
         // 迁移数据同样可能包含密码 / token：旧实现直接写 `sensitive: false`，
         // 迁移进来的密钥既没脱敏、又会被当成“可同步”推到云端。
-        let Some((sensitive, content)) =
-            sensitivity::apply(&detector, policy, clip.content)
-        else {
+        let Some((sensitive, content)) = sensitivity::apply(&detector, policy, clip.content) else {
             summary.skipped += 1;
             summary
                 .errors

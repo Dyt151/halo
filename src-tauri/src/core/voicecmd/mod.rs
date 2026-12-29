@@ -188,6 +188,10 @@ fn is_word(text: &str, words: &[&str]) -> bool {
 /// 要求纯 ASCII 是有意的——「抖音.app」这种中文串不能当网址开走，
 /// 它该被当成 App 名。
 fn looks_like_domain(text: &str) -> bool {
+    // `Safari.app` 是 App 名不是域名（.app 也是真实 TLD，必须先排除）。
+    if text.to_ascii_lowercase().ends_with(".app") {
+        return false;
+    }
     if !text.is_ascii() || text.len() < 4 || !text.contains('.') {
         return false;
     }
@@ -223,32 +227,34 @@ pub fn parse(raw: &str) -> Intent {
     if is_word(&spoken, PASTE_WORDS) {
         return Intent::PasteStackTop;
     }
-    let text = clean(raw).to_lowercase();
+    // 保留原始大小写：URL 路径与搜索词大小写敏感，只在比对词表时转小写。
+    let text = clean(raw);
     if text.is_empty() {
         return Intent::Unknown;
     }
+    let lower = text.to_lowercase();
     // 先认 Halo 自己的两件事，免得「打开面板」被当成一个叫「面板」的 App。
-    if is_word(&text, PANEL_WORDS) {
+    if is_word(&lower, PANEL_WORDS) {
         return Intent::ShowPanel;
     }
-    if is_word(&text, PASTE_WORDS) {
+    if is_word(&lower, PASTE_WORDS) {
         return Intent::PasteStackTop;
     }
-    if text.starts_with("http://") || text.starts_with("https://") {
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return Intent::OpenUrl(text);
     }
     if let Some(rest) = strip_prefix_any(&text, QUIT_PREFIXES) {
-        return target(rest, Intent::QuitApp, Intent::Unknown);
+        return target(rest, Intent::QuitApp, Intent::Unknown, false);
     }
     if let Some(rest) = strip_prefix_any(&text, SEARCH_PREFIXES) {
-        return target(rest, Intent::Search, Intent::Unknown);
+        return target(rest, Intent::Search, Intent::Unknown, false);
     }
     if let Some(rest) = strip_prefix_any(&text, OPEN_PREFIXES) {
         // 「打开面板」「打开剪贴板历史」还是指 Halo 的面板。
-        if is_word(rest, PANEL_WORDS) {
+        if is_word(&rest.to_lowercase(), PANEL_WORDS) {
             return Intent::ShowPanel;
         }
-        return target(rest, Intent::OpenApp, Intent::Unknown);
+        return target(rest, Intent::OpenApp, Intent::Unknown, true);
     }
     if looks_like_domain(&text) {
         return Intent::OpenUrl(format!("https://{text}"));
@@ -259,12 +265,19 @@ pub fn parse(raw: &str) -> Intent {
 }
 
 /// 前缀后面那段还得有内容，顺手也认一下「打开 youtube.com」这种。
-fn target(rest: &str, app_like: impl Fn(String) -> Intent, fallback: Intent) -> Intent {
+fn target(
+    rest: &str,
+    app_like: impl Fn(String) -> Intent,
+    fallback: Intent,
+    allow_domain: bool,
+) -> Intent {
     let rest = rest.trim();
     if rest.is_empty() {
         return fallback;
     }
-    if looks_like_domain(rest) {
+    // 只有「打开」意图才把域名当网址；「关闭 Safari.app」「搜索 github.com」
+    // 必须分别走退出 App 与搜索，不能被劫持去开浏览器。
+    if allow_domain && looks_like_domain(rest) {
         return Intent::OpenUrl(format!("https://{rest}"));
     }
     app_like(rest.to_string())
@@ -315,7 +328,13 @@ pub fn run(app: &AppHandle, raw: &str) -> Outcome {
             window::hide_voice_cmd(app);
             let state = app.state::<AppState>();
             match state.paste_stack_top() {
-                Ok(Some(_)) => Outcome::done("paste", "已粘贴栈顶".to_string()),
+                Ok(Some(crate::core::paste::PasteOutcome::Pasted)) => {
+                    Outcome::done("paste", "已粘贴栈顶".to_string())
+                }
+                // 只复制没贴上（无辅助功能权限等）不能报「已粘贴」。
+                Ok(Some(crate::core::paste::PasteOutcome::CopiedOnly { reason })) => {
+                    Outcome::failed("paste", format!("已复制到剪贴板，但没能粘贴：{reason}"))
+                }
                 Ok(None) => Outcome::failed("paste", "堆栈是空的".to_string()),
                 Err(e) => Outcome::failed("paste", e.message),
             }

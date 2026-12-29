@@ -67,7 +67,10 @@ fn handle_shortcut(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
                 .unwrap_or(0);
             let prev = LAST_SHOT_HOTKEY_MS.load(Ordering::Relaxed);
             if now_ms.saturating_sub(prev) < 350 {
-                tracing::debug!(delta_ms = now_ms.saturating_sub(prev), "忽略 350ms 内重复截图热键事件");
+                tracing::debug!(
+                    delta_ms = now_ms.saturating_sub(prev),
+                    "忽略 350ms 内重复截图热键事件"
+                );
                 return;
             }
             LAST_SHOT_HOTKEY_MS.store(now_ms, Ordering::Relaxed);
@@ -507,7 +510,10 @@ pub fn run() {
             crate::core::snap::init_host(app_handle.clone());
             crate::core::snap::apply_config(cfg.snap_island_enabled, cfg.snap_gap);
             crate::core::snap::apply_notch_shelf(cfg.notch_shelf_enabled);
-            crate::core::snap::apply_selection_bar(cfg.selection_bar_enabled, &cfg.selection_ai_target);
+            crate::core::snap::apply_selection_bar(
+                cfg.selection_bar_enabled,
+                &cfg.selection_ai_target,
+            );
 
             // 把配置与运行态写入 `~/.halo/settings-bridge.json`，供「系统设置 → Halo」实时读取；
             // 同时同步最近图片/文件剪贴索引到 `~/.halo/recent-media.json`，并启动 iCloud 跨设备双向联动。

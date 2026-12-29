@@ -83,7 +83,7 @@ fn probe() {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if now - LAST_PROBE.load(Ordering::Relaxed) < REPROBE_SECS {
+    if now.saturating_sub(LAST_PROBE.load(Ordering::Relaxed)) < REPROBE_SECS {
         return;
     }
     // 同一时刻只允许一个探测线程：卡住的那个不会被第二个替掉，也不会堆积。
@@ -208,7 +208,9 @@ fn normalized_address(raw: &str) -> String {
 /// 也给不出 `device_minorClassOfDevice_string`——iPhone / iPad / Watch 的
 /// BLE 广播就是这样混进列表的，正版直接丢掉。
 fn is_ghost(info: &serde_json::Value) -> bool {
-    info.get("device_minorType").and_then(|v| v.as_str()).is_none()
+    info.get("device_minorType")
+        .and_then(|v| v.as_str())
+        .is_none()
         && info
             .get("device_minorClassOfDevice_string")
             .and_then(|v| v.as_str())
@@ -308,9 +310,7 @@ pub fn set_power(on: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        battery_percent, order_devices, parse_profile, BluetoothDevice,
-    };
+    use super::{battery_percent, order_devices, parse_profile, BluetoothDevice};
 
     #[test]
     fn battery_percent_accepts_percent_strings() {
@@ -432,7 +432,12 @@ mod tests {
         order_devices(&mut devices);
         assert_eq!(
             devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            vec!["AirPods Pro", "Magic Keyboard", "AirPods Max", "索尼 WH-1000XM5"]
+            vec![
+                "AirPods Pro",
+                "Magic Keyboard",
+                "AirPods Max",
+                "索尼 WH-1000XM5"
+            ]
         );
     }
 

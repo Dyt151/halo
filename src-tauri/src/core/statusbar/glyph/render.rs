@@ -52,4 +52,3 @@ pub fn render_with_ime(
     let _ = spec;
     vec![0u8; IMAGE_SIZE * IMAGE_SIZE * 4]
 }
-

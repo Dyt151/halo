@@ -52,7 +52,9 @@ pub fn start() {
         .name("volume-feedback".to_string())
         .spawn(|| {
             let mut last = super::output_volume();
-            let mut last_tick = Instant::now() - MIN_TICK_GAP;
+            let mut last_tick = Instant::now()
+                .checked_sub(MIN_TICK_GAP)
+                .unwrap_or_else(Instant::now);
             loop {
                 std::thread::sleep(POLL_INTERVAL);
                 let Some(current) = super::output_volume() else {

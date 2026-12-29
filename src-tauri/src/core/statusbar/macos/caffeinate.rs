@@ -3,6 +3,7 @@
 //! 无需起外部 `caffeinate` 子进程，零常驻开销；Halo 退出时内核自动释放 assertion。
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,10 @@ struct ActiveAssertion {
 }
 
 static STATE: OnceLock<Mutex<Option<ActiveAssertion>>> = OnceLock::new();
+/// 全局单调代际：关闭后不清零，旧定时线程醒来不会误杀新开启的防休眠。
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 定时上限 24 小时，防异常入参让 Instant 加法溢出。
+const MAX_MINUTES: i32 = 24 * 60;
 
 fn guard() -> &'static Mutex<Option<ActiveAssertion>> {
     STATE.get_or_init(|| Mutex::new(None))
@@ -79,8 +84,9 @@ pub fn state() -> KeepAwakeState {
 
 /// 设置防休眠档位：`0` 关闭，`> 0` 持续指定分钟，`< 0` 一直保持唤醒。
 pub fn set_minutes(minutes: i32) -> Result<KeepAwakeState, String> {
+    let minutes = minutes.min(MAX_MINUTES);
     let mut slot = guard().lock_ok();
-    let next_gen = slot.as_ref().map(|a| a.generation + 1).unwrap_or(1);
+    let next_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
 
     if let Some(old) = slot.take() {
         unsafe {
