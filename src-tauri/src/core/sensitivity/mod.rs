@@ -59,9 +59,18 @@ impl SensitivityDetector {
             return SensitivityResult::flagged("matched pattern: pem private key");
         }
         const STRONG_PREFIXES: &[&str] = &[
-            "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", // GitHub token
-            "xoxb-", "xoxp-", "xoxa-", "xoxr-",             // Slack token
-            "ssh-rsa ", "ssh-ed25519 ", "ssh-dss ",
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "ghu_",
+            "github_pat_", // GitHub token
+            "xoxb-",
+            "xoxp-",
+            "xoxa-",
+            "xoxr-", // Slack token
+            "ssh-rsa ",
+            "ssh-ed25519 ",
+            "ssh-dss ",
             "-----begin openssh private key-----",
             "-----begin pgp private key block-----",
         ];
@@ -87,7 +96,9 @@ impl SensitivityDetector {
         //    普通日常文本与命令（如 `pwd`、`Forgot password`、`JWT token 文档`）。
         if trimmed.len() <= 2048 {
             for line in trimmed.lines().take(30) {
-                let Some((k, v)) = split_pair(line) else { continue };
+                let Some((k, v)) = split_pair(line) else {
+                    continue;
+                };
                 let k = k.trim().to_lowercase();
                 let v = v.trim();
                 // 键名过长通常是自然语言句子（含冒号），不是配置文件或凭据项。
@@ -95,8 +106,20 @@ impl SensitivityDetector {
                     continue;
                 }
                 let key_hit = [
-                    "password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
-                    "access_key", "private_key", "密码", "口令", "密钥", "令牌", "私钥",
+                    "password",
+                    "passwd",
+                    "pwd",
+                    "secret",
+                    "token",
+                    "api_key",
+                    "apikey",
+                    "access_key",
+                    "private_key",
+                    "密码",
+                    "口令",
+                    "密钥",
+                    "令牌",
+                    "私钥",
                 ]
                 .iter()
                 .any(|kw| k.contains(kw));

@@ -1,6 +1,6 @@
 //! 历史写入：入库去重、删除/撤销、用户标记变更。
 
-use super::maintenance::{all_image_paths, prune_image_files};
+use super::maintenance::{all_image_paths, is_local_deletable_image, prune_image_files};
 use super::*;
 
 impl HistoryService {
@@ -242,9 +242,11 @@ impl HistoryService {
             // 撤销删除 = 内容是用户还要的：把墓碑一并撤掉，否则下次同步又会删掉它。
             conn.execute("DELETE FROM sync_tombstones WHERE hash = ?1", [&item.hash])?;
             let existing: Option<i64> = conn
-                .query_row("SELECT id FROM clips WHERE hash = ?1 LIMIT 1", [&item.hash], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT id FROM clips WHERE hash = ?1 LIMIT 1",
+                    [&item.hash],
+                    |r| r.get(0),
+                )
                 .optional()?;
             if let Some(id) = existing {
                 return Ok(ClipItem { id, ..item });
@@ -259,9 +261,11 @@ impl HistoryService {
         let content_type = item.content.content_type().as_str().to_string();
         let conn = self.db.lock_ok();
         let id_taken: bool = conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE id = ?1)", [item.id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clips WHERE id = ?1)",
+                [item.id],
+                |r| r.get(0),
+            )
             .unwrap_or(false);
         if id_taken {
             // 原 id 已被新内容占用（删后又存了好几条）：退化为普通插入拿新 id，并补回图片 OCR 索引。
@@ -326,7 +330,13 @@ impl HistoryService {
 
     /// 把单条图片记录的路径更新为新的持久化路径（例如迁入 iCloud `vault/files/` 后消除本机双份存图），
     /// 保留原有 `id`、`hash`、`created_at` 与置顶/收藏状态不变。
-    pub fn update_image_path(&self, id: i64, new_path: &str, width: u32, height: u32) -> CommandResult<bool> {
+    pub fn update_image_path(
+        &self,
+        id: i64,
+        new_path: &str,
+        width: u32,
+        height: u32,
+    ) -> CommandResult<bool> {
         let content = ClipContent::Image {
             path: new_path.to_string(),
             width,
@@ -450,9 +460,7 @@ impl HistoryService {
     /// 空白要当成「清除」而不是写进库里：否则标签栏会多出一个永远点不中的空 chip。
     /// 长度也要卡住：标签会整条渲染在卡片底部，几千字的长文本会把布局撑坏。
     pub fn set_tag(&self, id: i64, tag: Option<String>) -> CommandResult<()> {
-        let tag = tag
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+        let tag = tag.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         if let Some(t) = tag.as_deref() {
             if t.chars().count() > MAX_TAG_CHARS {
                 return Err(AppError::with_details(
@@ -463,10 +471,7 @@ impl HistoryService {
             }
         }
         let conn = self.db.lock_ok();
-        let updated = conn.execute(
-            "UPDATE clips SET tag = ?1 WHERE id = ?2",
-            params![tag, id],
-        )?;
+        let updated = conn.execute("UPDATE clips SET tag = ?1 WHERE id = ?2", params![tag, id])?;
         ensure_existing(updated, id)
     }
 

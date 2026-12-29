@@ -338,10 +338,7 @@ mod tests {
     use std::fs;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "halo-services-{}-{name}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("halo-services-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create scratch dir");
         dir
@@ -428,7 +425,12 @@ mod tests {
     #[test]
     fn action_protocol_matches_extension_strings() {
         // 这些字符串同时出现在 Swift 的 Action enum 里，改动必须两边同步。
-        let expected = ["newTextFile", "newMarkdownFile", "copyPath", "openInTerminal"];
+        let expected = [
+            "newTextFile",
+            "newMarkdownFile",
+            "copyPath",
+            "openInTerminal",
+        ];
         let actual: Vec<&str> = ServiceAction::ALL
             .iter()
             .map(ServiceAction::message)
@@ -446,7 +448,10 @@ mod tests {
         let a = PathBuf::from("/Users/demo/Desktop/a.txt");
         let b = PathBuf::from("/Users/demo/Desktop/中文 目录");
         assert_eq!(
-            format_paths_for_copy(std::slice::from_ref(&a), Some(Path::new("/Users/demo/Desktop"))),
+            format_paths_for_copy(
+                std::slice::from_ref(&a),
+                Some(Path::new("/Users/demo/Desktop"))
+            ),
             Some("/Users/demo/Desktop/a.txt".to_string())
         );
         assert_eq!(

@@ -23,7 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::core::clipboard::types::{ClipContent, ClipEvent, ClipItem, ContentType, HistoryQuery, SyncState};
+use crate::core::clipboard::types::{
+    ClipContent, ClipEvent, ClipItem, ContentType, HistoryQuery, SyncState,
+};
 use crate::state::AppState;
 
 const SUBDIR_VAULT: &str = "vault";
@@ -60,6 +62,18 @@ static LAST_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
 static FSEVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static FSEVENT_RUNNING: AtomicBool = AtomicBool::new(false);
 static INBOX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// 串行化 set_enabled / stop 的启停切换，避免并发调用重复起 boot 线程与 watcher。
+static WATCHER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// 串行化散件文件写入/删除，避免同一 hash 的写与删、过期清理互相竞态。
+static VAULT_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn vault_io_guard() -> std::sync::MutexGuard<'static, ()> {
+    VAULT_IO_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 static VAULT_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SEEN_VAULT_FILES: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();
 static LATEST_SHOT_HASH: OnceLock<Mutex<String>> = OnceLock::new();
@@ -80,14 +94,20 @@ extern "C" {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum VaultPayload {
-    Text { value: String },
-    Html { value: String },
+    Text {
+        value: String,
+    },
+    Html {
+        value: String,
+    },
     Image {
         file: String,
         width: u32,
         height: u32,
     },
-    Files { paths: Vec<String> },
+    Files {
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,21 +242,29 @@ pub fn init(state: AppState, enabled: bool) {
 
 /// 热切换 iCloud 联动开关。
 pub fn set_enabled(enabled: bool) {
+    let _guard = WATCHER_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let prev = ENABLED.swap(enabled, Ordering::SeqCst);
+    if enabled == prev {
+        // 幂等：配置补丁每次都会调用本函数，状态未变时不要重启 watcher / 全库扫描。
+        return;
+    }
     if !enabled {
         stop_watcher();
-        if prev {
-            tracing::info!("iCloud 散件库与跨设备联动已关闭");
-        }
+        tracing::info!("iCloud 散件库与跨设备联动已关闭");
         return;
     }
 
     let Some(root) = icloud_root() else {
+        ENABLED.store(false, Ordering::SeqCst);
         tracing::info!("未检测到 iCloud Drive 目录，跳过启用 iCloud 散件库");
         return;
     };
 
     if let Err(err) = ensure_layout(&root) {
+        ENABLED.store(false, Ordering::SeqCst);
         tracing::warn!("创建 iCloud 散件库目录失败: {err}");
         return;
     }
@@ -245,6 +273,10 @@ pub fn set_enabled(enabled: bool) {
     std::thread::Builder::new()
         .name("halo-icloud-boot".into())
         .spawn(move || {
+            // boot 线程排队期间用户可能已关闭开关：重检后再启动 watcher 与全库扫描。
+            if !ENABLED.load(Ordering::SeqCst) {
+                return;
+            }
             start_watcher(&root_boot);
             if let Some(state) = HOST_STATE.get() {
                 // 确保用户配置始终备份在 `vault/config.json`（重建本地索引时保留横排卡片/快捷键/状态栏等全部设置）。
@@ -256,7 +288,8 @@ pub fn set_enabled(enabled: bool) {
                 }
                 let local_count = state.history.stats().map(|s| s.total).unwrap_or(0);
                 let has_vault_items = !list_vault_item_files(&root_boot).is_empty();
-                let missing_local_imgs = local_count > 0 && state.history.has_missing_local_images();
+                let missing_local_imgs =
+                    local_count > 0 && state.history.has_missing_local_images();
 
                 if has_vault_items && (local_count == 0 || missing_local_imgs) {
                     // 若库非空但存在失效的本机旧图路径，先将未落盘的近期有效文本补入散件，
@@ -297,7 +330,9 @@ pub fn set_enabled(enabled: bool) {
     std::thread::Builder::new()
         .name("halo-icloud-shortcuts".into())
         .spawn(move || {
-            ensure_iphone_shortcuts(&root_sc);
+            if ENABLED.load(Ordering::SeqCst) {
+                ensure_iphone_shortcuts(&root_sc);
+            }
         })
         .ok();
 
@@ -306,6 +341,10 @@ pub fn set_enabled(enabled: bool) {
 
 /// 退出前释放原生 FSEvents 监听。
 pub fn stop() {
+    let _guard = WATCHER_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     ENABLED.store(false, Ordering::SeqCst);
     stop_watcher();
 }
@@ -378,7 +417,9 @@ pub fn delete_clip_piece(hash: String) {
     };
     std::thread::spawn(move || {
         let deleted_at = now_ms();
-        let tomb_path = root.join(SUBDIR_VAULT_TOMBSTONES).join(format!("{hash}.del"));
+        let tomb_path = root
+            .join(SUBDIR_VAULT_TOMBSTONES)
+            .join(format!("{hash}.del"));
         let _ = atomic_write(&tomb_path, deleted_at.to_string().as_bytes());
         record_seen_file(&tomb_path);
         remove_piece_files_for_hash(&root, &hash);
@@ -422,7 +463,10 @@ pub fn rebuild_index_now() -> Option<RebuildReport> {
     crate::commands::write_settings_bridge(state);
     crate::core::services::notify(
         "已从 iCloud 重建本地索引",
-        &format!("恢复 {} 条记录（含 {} 张图片）", report.restored, report.images),
+        &format!(
+            "恢复 {} 条记录（含 {} 张图片）",
+            report.restored, report.images
+        ),
     );
     Some(report)
 }
@@ -480,13 +524,14 @@ pub extern "C" fn halo_icloud_on_fs_event() {
     {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("halo-icloud-fsevent".into())
         .spawn(|| {
             loop {
                 FSEVENT_PENDING.store(false, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(350));
                 if !ENABLED.load(Ordering::SeqCst) {
+                    FSEVENT_RUNNING.store(false, Ordering::SeqCst);
                     break;
                 }
                 if let (Some(state), Some(root)) = (HOST_STATE.get(), icloud_root()) {
@@ -507,6 +552,11 @@ pub extern "C" fn halo_icloud_on_fs_event() {
                 }
             }
         });
+    if spawned.is_err() {
+        // 线程没起来就必须复位，否则 FSEVENT_RUNNING 永远为 true、后续事件全部被吞。
+        FSEVENT_RUNNING.store(false, Ordering::SeqCst);
+        FSEVENT_PENDING.store(false, Ordering::SeqCst);
+    }
 }
 
 fn start_watcher(root: &Path) {
@@ -586,10 +636,21 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("data");
-    let tmp = dest.with_file_name(format!(".{file_name}.tmp"));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, dest)?;
-    Ok(())
+    // 唯一临时名：并发写同一目标时不互相踩踏（pid + 单调序号 + 纳秒）。
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = dest.with_file_name(format!(
+        ".{file_name}.{}.{seq}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let result = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, dest));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn now_ms() -> i64 {
@@ -608,7 +669,11 @@ fn now_secs() -> u64 {
 
 /// 按毫秒时间戳计算 `YYYY-MM` 月份分桶目录名（纯算术 Gregorian 转换，零额外依赖）。
 pub(crate) fn month_bucket_from_ms(ts_ms: i64) -> String {
-    let secs = if ts_ms > 0 { ts_ms / 1000 } else { now_secs() as i64 };
+    let secs = if ts_ms > 0 {
+        ts_ms / 1000
+    } else {
+        now_secs() as i64
+    };
     // UTC+8 近似东八区分月即可（仅作文件分桶避免单目录过多文件）
     let days = (secs + 8 * 3600).div_euclid(86_400);
     // Howard Hinnant civil_from_days 算法
@@ -671,6 +736,12 @@ fn write_piece_to_vault(
     if item.hash.is_empty() {
         return Ok(false);
     }
+    // 本地加密条目的密文只对本机主密钥有意义，写进 iCloud 既无法跨设备解密、
+    // 又把密文散布到云盘：直接跳过（敏感但未加密条目仍按原设计同步）。
+    if crate::core::sensitivity::is_encrypted(&item.content) {
+        return Ok(false);
+    }
+    let _io_guard = vault_io_guard();
     let cutoff = now_ms() - VAULT_RETENTION_MS;
     if !should_keep_in_vault(item.created_at, item.pinned, item.favorite, cutoff) {
         return Ok(false);
@@ -801,7 +872,9 @@ fn write_piece_to_vault(
         .or(existing_ocr);
 
     // 若以前删过同一 hash 又重新复制，顺手清掉旧墓碑。
-    let tomb_path = root.join(SUBDIR_VAULT_TOMBSTONES).join(format!("{}.del", item.hash));
+    let tomb_path = root
+        .join(SUBDIR_VAULT_TOMBSTONES)
+        .join(format!("{}.del", item.hash));
     if tomb_path.exists() {
         let _ = fs::remove_file(&tomb_path);
     }
@@ -829,7 +902,10 @@ fn write_piece_to_vault(
 }
 
 fn write_meta_to_vault(root: &Path, meta: &VaultMeta) -> std::io::Result<()> {
-    let path = root.join(SUBDIR_VAULT_META).join(format!("{}.json", meta.hash));
+    let _io_guard = vault_io_guard();
+    let path = root
+        .join(SUBDIR_VAULT_META)
+        .join(format!("{}.json", meta.hash));
     let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
     atomic_write(&path, &bytes)?;
     record_seen_file(&path);
@@ -837,6 +913,7 @@ fn write_meta_to_vault(root: &Path, meta: &VaultMeta) -> std::io::Result<()> {
 }
 
 fn remove_piece_files_for_hash(root: &Path, hash: &str) {
+    let _io_guard = vault_io_guard();
     let items_dir = root.join(SUBDIR_VAULT_ITEMS);
     let target_name = format!("{hash}.json");
     if let Ok(months) = fs::read_dir(&items_dir) {
@@ -1024,6 +1101,7 @@ fn migrate_local_image_rows_to_vault(state: &AppState, root: &Path) {
 /// 定期滚动清理超过 30 天的普通散件（收藏/置顶永久保留）及无引用孤儿图片文件；
 /// 若传入 `state`，同步从本地 SQLite 索引移除对应过期条目，避免图片原图过期后留下破损缩略图行。
 pub(crate) fn prune_expired_vault(state: Option<&AppState>, root: &Path, force: bool) {
+    let _io_guard = vault_io_guard();
     let now_s = now_secs();
     let last = LAST_PRUNE_SECS.load(Ordering::Relaxed);
     if !force && now_s.saturating_sub(last) < PRUNE_INTERVAL_SECS {
@@ -1055,7 +1133,9 @@ pub(crate) fn prune_expired_vault(state: Option<&AppState>, root: &Path, force: 
 
         if !should_keep_in_vault(piece.created_at, pinned, favorite, cutoff_ms) {
             let _ = fs::remove_file(&path);
-            let meta_path = root.join(SUBDIR_VAULT_META).join(format!("{}.json", piece.hash));
+            let meta_path = root
+                .join(SUBDIR_VAULT_META)
+                .join(format!("{}.json", piece.hash));
             let _ = fs::remove_file(&meta_path);
             expired_hashes.push(piece.hash);
             removed_items += 1;
@@ -1080,7 +1160,11 @@ pub(crate) fn prune_expired_vault(state: Option<&AppState>, root: &Path, force: 
     if let Ok(months) = fs::read_dir(root.join(SUBDIR_VAULT_ITEMS)) {
         for m in months.flatten() {
             let p = m.path();
-            if p.is_dir() && fs::read_dir(&p).map(|mut it| it.next().is_none()).unwrap_or(false) {
+            if p.is_dir()
+                && fs::read_dir(&p)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+            {
                 let _ = fs::remove_dir(&p);
             }
         }
@@ -1244,7 +1328,9 @@ fn vault_piece_to_clip(
     }
     let pinned = meta.map(|m| m.pinned).unwrap_or(piece.pinned);
     let favorite = meta.map(|m| m.favorite).unwrap_or(piece.favorite);
-    let tag = meta.map(|m| m.tag.clone()).unwrap_or_else(|| piece.tag.clone());
+    let tag = meta
+        .map(|m| m.tag.clone())
+        .unwrap_or_else(|| piece.tag.clone());
 
     let (content, is_img) = match &piece.payload {
         VaultPayload::Text { value } => (ClipContent::Text(value.clone()), false),
@@ -1262,7 +1348,9 @@ fn vault_piece_to_clip(
             let vault_file = root.join(SUBDIR_VAULT_FILES).join(file);
             if !vault_file.is_file() {
                 // 可能是尚未下载的 .icloud 占位，尝试拉起下载
-                let placeholder = root.join(SUBDIR_VAULT_FILES).join(format!(".{file}.icloud"));
+                let placeholder = root
+                    .join(SUBDIR_VAULT_FILES)
+                    .join(format!(".{file}.icloud"));
                 if placeholder.exists() {
                     trigger_icloud_download(&placeholder);
                 }
@@ -1385,7 +1473,9 @@ fn pull_vault_changes_in_dir(state: &AppState, root: &Path) {
             record_seen_file(&path);
             continue;
         }
-        if let Some((clip, is_img, ocr_text)) = vault_piece_to_clip(root, &piece, metas.get(&piece.hash)) {
+        if let Some((clip, is_img, ocr_text)) =
+            vault_piece_to_clip(root, &piece, metas.get(&piece.hash))
+        {
             if let Ok(new_id) = state.history.insert_with_time(clip, piece.created_at) {
                 if let Some(ref ocr) = ocr_text {
                     let _ = state.history.update_image_ocr_text(new_id, ocr);
@@ -1417,7 +1507,12 @@ fn pull_vault_changes_in_dir(state: &AppState, root: &Path) {
                 if let Ok(meta) = serde_json::from_slice::<VaultMeta>(&bytes) {
                     if state
                         .history
-                        .sync_meta_by_hash(&meta.hash, meta.pinned, meta.favorite, meta.tag.as_deref())
+                        .sync_meta_by_hash(
+                            &meta.hash,
+                            meta.pinned,
+                            meta.favorite,
+                            meta.tag.as_deref(),
+                        )
                         .unwrap_or(false)
                     {
                         meta_updated += 1;
@@ -1433,27 +1528,41 @@ fn pull_vault_changes_in_dir(state: &AppState, root: &Path) {
     if cfg_path.is_file() && !is_file_already_seen(&cfg_path) {
         record_seen_file(&cfg_path);
         if let Ok(bytes) = fs::read(&cfg_path) {
-            if let Ok(mut remote_cfg) = serde_json::from_slice::<crate::config::settings::Config>(&bytes) {
+            if let Ok(mut remote_cfg) =
+                serde_json::from_slice::<crate::config::settings::Config>(&bytes)
+            {
                 remote_cfg.migrate();
                 // 保持本机当前的 iCloud 开关态，避免对端短暂关开关把本机一起停掉
                 let local_cfg = state.config.get();
                 remote_cfg.icloud_sync_enabled = local_cfg.icloud_sync_enabled;
-                if serde_json::to_string(&remote_cfg).ok() != serde_json::to_string(&local_cfg).ok() {
+                if serde_json::to_string(&remote_cfg).ok() != serde_json::to_string(&local_cfg).ok()
+                {
                     if let Ok(saved) = state.config.save_local_only(remote_cfg) {
-                        let _ = state.hotkey.apply_with_report(&saved);
-                        crate::window::apply_tray_visibility(&state.app, saved.statusbar.enabled);
-                        crate::refresh_tray_screenshot_label(&saved.hotkeys.screenshot);
-                        crate::core::statusbar::tray::request_refresh();
-                        crate::core::snap::apply_config(saved.snap_island_enabled, saved.snap_gap);
-                        crate::core::snap::apply_notch_shelf(saved.notch_shelf_enabled);
-                        crate::core::snap::apply_selection_bar(
-                            saved.selection_bar_enabled,
-                            &saved.selection_ai_target,
-                        );
-                        crate::window::sync_theme(&state.app, &saved.theme);
-                        crate::commands::write_settings_bridge(state);
-                        use tauri::Emitter;
-                        let _ = state.app.emit(crate::events::CONFIG_CHANGED, &saved);
+                        // 本函数跑在后台线程：托盘/窗口/主题等 UI 更新必须回主线程执行。
+                        let state_clone = state.clone();
+                        let _ = state.app.run_on_main_thread(move || {
+                            let state = &state_clone;
+                            let _ = state.hotkey.apply_with_report(&saved);
+                            crate::window::apply_tray_visibility(
+                                &state.app,
+                                saved.statusbar.enabled,
+                            );
+                            crate::refresh_tray_screenshot_label(&saved.hotkeys.screenshot);
+                            crate::core::statusbar::tray::request_refresh();
+                            crate::core::snap::apply_config(
+                                saved.snap_island_enabled,
+                                saved.snap_gap,
+                            );
+                            crate::core::snap::apply_notch_shelf(saved.notch_shelf_enabled);
+                            crate::core::snap::apply_selection_bar(
+                                saved.selection_bar_enabled,
+                                &saved.selection_ai_target,
+                            );
+                            crate::window::sync_theme(&state.app, &saved.theme);
+                            crate::commands::write_settings_bridge(state);
+                            use tauri::Emitter;
+                            let _ = state.app.emit(crate::events::CONFIG_CHANGED, &saved);
+                        });
                         tracing::info!("已从 iCloud 散件库热同步远端配置更新");
                     }
                 }
@@ -1508,7 +1617,9 @@ pub fn rebuild_index_from_dir(state: &AppState, root: &Path) -> RebuildReport {
             }
         }
         // 图片原图可能还是 `.icloud` 占位：转换失败时不要记 seen，下载完成后增量同步会再处理。
-        if let Some((clip, is_img, ocr_text)) = vault_piece_to_clip(root, piece, metas.get(&piece.hash)) {
+        if let Some((clip, is_img, ocr_text)) =
+            vault_piece_to_clip(root, piece, metas.get(&piece.hash))
+        {
             record_seen_file(path);
             if let Ok(new_id) = state.history.insert_with_time(clip, piece.created_at) {
                 if let Some(ref ocr) = ocr_text {
@@ -1797,11 +1908,17 @@ pub(crate) fn classify_inbox_file(path: &Path) -> Option<InboxPayload> {
         if let Ok(raw) = fs::read_to_string(path) {
             if ext == "webloc" {
                 if let Some(u) = extract_webloc_url(&raw) {
-                    return Some(InboxPayload::Text { text: u, pin: false });
+                    return Some(InboxPayload::Text {
+                        text: u,
+                        pin: false,
+                    });
                 }
             } else if ext == "url" {
                 if let Some(u) = extract_ini_url(&raw) {
-                    return Some(InboxPayload::Text { text: u, pin: false });
+                    return Some(InboxPayload::Text {
+                        text: u,
+                        pin: false,
+                    });
                 }
             } else if ext == "json" {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -1884,7 +2001,10 @@ pub fn process_inbox_in_dir(state: &AppState, root: &Path) {
                 let _ = fs::remove_file(&path);
                 if sensitive {
                     // 疑似密码/密钥：只入（加密）历史，不放进系统剪贴板，也不在通知横幅里露明文。
-                    crate::core::services::notify("收到来自 iPhone 的敏感文本", "已存入历史（未放入剪贴板）");
+                    crate::core::services::notify(
+                        "收到来自 iPhone 的敏感文本",
+                        "已存入历史（未放入剪贴板）",
+                    );
                     tracing::info!("已接收 iCloud 收件箱敏感文本");
                     continue;
                 }
@@ -1903,7 +2023,11 @@ pub fn process_inbox_in_dir(state: &AppState, root: &Path) {
                     });
                 }
                 crate::core::services::notify("收到来自 iPhone 的文本（已可 ⌘V）", &preview);
-                tracing::info!(chars = text.chars().count(), pin, "已接收 iCloud 收件箱文本");
+                tracing::info!(
+                    chars = text.chars().count(),
+                    pin,
+                    "已接收 iCloud 收件箱文本"
+                );
             }
             InboxPayload::Image(img_path) => {
                 if handle_inbox_image(state, &img_path) {
@@ -2032,7 +2156,10 @@ fn handle_inbox_file(state: &AppState, src: &Path) {
         source_app: Some("iPhone".to_string()),
         remote: true,
     });
-    crate::core::services::notify("收到来自 iPhone 的文件", &format!("「{fname}」已放入刘海暂存架"));
+    crate::core::services::notify(
+        "收到来自 iPhone 的文件",
+        &format!("「{fname}」已放入刘海暂存架"),
+    );
     tracing::info!(file = %fname, "已接收 iCloud 收件箱文件并转入刘海暂存架");
 }
 
@@ -2063,7 +2190,11 @@ pub(crate) fn build_shortcut_send_to_mac_xml(use_cloud_docs: bool) -> String {
     } else {
         String::new()
     };
-    let dest_path = if use_cloud_docs { "收件箱/" } else { "Halo/收件箱/" };
+    let dest_path = if use_cloud_docs {
+        "收件箱/"
+    } else {
+        "Halo/收件箱/"
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -2524,7 +2655,10 @@ pub fn ensure_iphone_shortcuts(root: &Path) {
     let mut all_ok = true;
     for (name, xml) in specs {
         let out = dir.join(name);
-        if !force_regen && out.is_file() && fs::metadata(&out).map(|m| m.len() > 256).unwrap_or(false) {
+        if !force_regen
+            && out.is_file()
+            && fs::metadata(&out).map(|m| m.len() > 256).unwrap_or(false)
+        {
             continue;
         }
         let raw_path = tmp_dir.join(format!("raw_{name}"));
@@ -2631,7 +2765,9 @@ mod tests {
         let old_plain = VaultPiece {
             version: 1,
             hash: "old_plain".into(),
-            payload: VaultPayload::Text { value: "expired".into() },
+            payload: VaultPayload::Text {
+                value: "expired".into(),
+            },
             source_app: None,
             icon_file: None,
             ocr_text: None,
@@ -2644,7 +2780,9 @@ mod tests {
         let old_fav = VaultPiece {
             version: 1,
             hash: "old_fav".into(),
-            payload: VaultPayload::Text { value: "keep forever".into() },
+            payload: VaultPayload::Text {
+                value: "keep forever".into(),
+            },
             source_app: None,
             icon_file: None,
             ocr_text: None,
@@ -2655,8 +2793,16 @@ mod tests {
             tag: Some("常用".into()),
         };
         let b = month_bucket_from_ms(old_ts);
-        atomic_write(&dir.join(SUBDIR_VAULT_ITEMS).join(&b).join("old_plain.json"), &serde_json::to_vec(&old_plain).unwrap()).unwrap();
-        atomic_write(&dir.join(SUBDIR_VAULT_ITEMS).join(&b).join("old_fav.json"), &serde_json::to_vec(&old_fav).unwrap()).unwrap();
+        atomic_write(
+            &dir.join(SUBDIR_VAULT_ITEMS).join(&b).join("old_plain.json"),
+            &serde_json::to_vec(&old_plain).unwrap(),
+        )
+        .unwrap();
+        atomic_write(
+            &dir.join(SUBDIR_VAULT_ITEMS).join(&b).join("old_fav.json"),
+            &serde_json::to_vec(&old_fav).unwrap(),
+        )
+        .unwrap();
         assert_eq!(list_vault_item_files(&dir).len(), 3);
 
         prune_expired_vault(None, &dir, true);
@@ -2707,22 +2853,32 @@ mod tests {
 
         let plain_json = dir.join("package.json");
         fs::write(&plain_json, r#"{"name":"demo"}"#).unwrap();
-        assert!(matches!(classify_inbox_file(&plain_json), Some(InboxPayload::File(_))));
+        assert!(matches!(
+            classify_inbox_file(&plain_json),
+            Some(InboxPayload::File(_))
+        ));
 
         let img = dir.join("photo.heic");
         fs::write(&img, b"fake").unwrap();
-        assert!(matches!(classify_inbox_file(&img), Some(InboxPayload::Image(_))));
+        assert!(matches!(
+            classify_inbox_file(&img),
+            Some(InboxPayload::Image(_))
+        ));
 
         let pdf = dir.join("report.pdf");
         fs::write(&pdf, b"%PDF-1.4").unwrap();
-        assert!(matches!(classify_inbox_file(&pdf), Some(InboxPayload::File(_))));
+        assert!(matches!(
+            classify_inbox_file(&pdf),
+            Some(InboxPayload::File(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn vault_image_already_in_vault_reuses_single_file_and_direct_reads() {
-        let dir = std::env::temp_dir().join(format!("halo_vault_img_test_{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("halo_vault_img_test_{}", uuid::Uuid::new_v4()));
         ensure_layout(&dir).unwrap();
 
         let direct_img = dir.join(SUBDIR_VAULT_FILES).join("clip_abc123.png");
@@ -2791,8 +2947,13 @@ mod tests {
         recopied.preview = "🖼".into();
         assert!(write_piece_to_vault(&dir, &recopied, None, true).unwrap());
         let pieces_after = list_vault_item_files(&dir);
-        assert_eq!(pieces_after.len(), 1, "跨月重复复制不得在旧月份留下第二份散件");
-        let fresh_piece: VaultPiece = serde_json::from_slice(&fs::read(&pieces_after[0]).unwrap()).unwrap();
+        assert_eq!(
+            pieces_after.len(),
+            1,
+            "跨月重复复制不得在旧月份留下第二份散件"
+        );
+        let fresh_piece: VaultPiece =
+            serde_json::from_slice(&fs::read(&pieces_after[0]).unwrap()).unwrap();
         assert_eq!(fresh_piece.created_at, next_month_ts);
         assert_eq!(fresh_piece.ocr_text.as_deref(), Some("截图识别文字"));
 

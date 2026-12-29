@@ -199,7 +199,13 @@ pub fn handle_url(app: &AppHandle, raw_url: &str) {
     match url.host_str() {
         Some("action") => match parse_url_request(&url) {
             Ok(mut request) => {
-                if request.id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if request
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
                     tracing::warn!("拒绝缺少唯一 id 的 Finder URL 请求");
                     return;
                 }
@@ -477,9 +483,7 @@ pub fn start(_app: AppHandle) {
 
 /// 查询扩展状态。
 pub fn status() -> FinderIntegrationStatus {
-    let appex_present = appex_path()
-        .map(|path| path.exists())
-        .unwrap_or(false);
+    let appex_present = appex_path().map(|path| path.exists()).unwrap_or(false);
     let (installed, enabled) = pluginkit_state();
     FinderIntegrationStatus {
         supported: true,
@@ -620,7 +624,10 @@ fn appex_fingerprint(appex: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for target in [&binary, &plist] {
         if let Ok(meta) = fs::metadata(target) {
-            if let Ok(modified) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|e| std::io::Error::new(ErrorKind::Other, e))) {
+            if let Ok(modified) = meta.modified().and_then(|t| {
+                t.duration_since(UNIX_EPOCH)
+                    .map_err(|e| std::io::Error::new(ErrorKind::Other, e))
+            }) {
                 parts.push(format!("{}-{}", meta.len(), modified.as_nanos()));
             }
         }
@@ -705,11 +712,7 @@ fn pluginkit_state() -> (bool, bool) {
 
 /// `Halo.app/Contents/PlugIns/HaloFinderExtension.appex`。
 fn appex_path() -> Option<PathBuf> {
-    Some(
-        app_bundle_path()?
-            .join("Contents/PlugIns")
-            .join(APPEX_NAME),
-    )
+    Some(app_bundle_path()?.join("Contents/PlugIns").join(APPEX_NAME))
 }
 
 /// `Halo.app`。
@@ -944,10 +947,13 @@ mod tests {
     fn ipc_token_verification_rejects_missing_or_wrong_token() {
         let tok = ipc_token();
         assert_eq!(tok.len(), 64);
-        let ok = tauri::Url::parse(&format!("halo-finder://command?name=refresh_bridge&token={tok}"))
-            .expect("valid url");
+        let ok = tauri::Url::parse(&format!(
+            "halo-finder://command?name=refresh_bridge&token={tok}"
+        ))
+        .expect("valid url");
         let missing = tauri::Url::parse("halo-finder://command?name=quit").expect("valid url");
-        let wrong = tauri::Url::parse("halo-finder://command?name=quit&token=deadbeef").expect("valid url");
+        let wrong =
+            tauri::Url::parse("halo-finder://command?name=quit&token=deadbeef").expect("valid url");
         assert!(verify_ipc_token(&ok));
         assert!(!verify_ipc_token(&missing));
         assert!(!verify_ipc_token(&wrong));
@@ -997,7 +1003,10 @@ mod tests {
         assert_eq!(req.id.as_deref(), Some("req-1"));
         assert_eq!(req.action, "newTextFile");
         assert_eq!(req.paths, vec!["/Users/demo/Desktop/每个领导"]);
-        assert_eq!(req.container.as_deref(), Some("/Users/demo/Desktop/每个领导"));
+        assert_eq!(
+            req.container.as_deref(),
+            Some("/Users/demo/Desktop/每个领导")
+        );
         assert_eq!(req.created_at, 1798216928805);
     }
 

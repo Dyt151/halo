@@ -57,7 +57,11 @@ pub(super) fn draw_ime_text(ctx: &CGContext, palette: &Palette, marker: char, al
     attr.replace_str(&text, CFRange::init(0, 0));
     let range = CFRange::init(0, text.char_len());
     unsafe {
-        attr.set_attribute(range, core_text::string_attributes::kCTFontAttributeName, font);
+        attr.set_attribute(
+            range,
+            core_text::string_attributes::kCTFontAttributeName,
+            font,
+        );
         let ink = palette.resolve(palette.ink);
         let color = CGColor::rgb(
             ink[0] as f64 / 255.0,
@@ -85,12 +89,9 @@ pub(super) fn draw_ime_text(ctx: &CGContext, palette: &Palette, marker: char, al
 /// 字牌字体按字符脚本取系统字体；否则 CTFontCreateWithName 拿不到 SF 的
 /// 命名实例（会静默退到 Times），中文字符也会变成豆腐块。
 fn ime_font(marker: char) -> Option<&'static core_text::font::CTFont> {
-    static LATIN: std::sync::OnceLock<Option<core_text::font::CTFont>> =
-        std::sync::OnceLock::new();
-    static CJK: std::sync::OnceLock<Option<core_text::font::CTFont>> =
-        std::sync::OnceLock::new();
-    static KANA: std::sync::OnceLock<Option<core_text::font::CTFont>> =
-        std::sync::OnceLock::new();
+    static LATIN: std::sync::OnceLock<Option<core_text::font::CTFont>> = std::sync::OnceLock::new();
+    static CJK: std::sync::OnceLock<Option<core_text::font::CTFont>> = std::sync::OnceLock::new();
+    static KANA: std::sync::OnceLock<Option<core_text::font::CTFont>> = std::sync::OnceLock::new();
     static HANGUL: std::sync::OnceLock<Option<core_text::font::CTFont>> =
         std::sync::OnceLock::new();
 
@@ -112,11 +113,8 @@ fn ime_font(marker: char) -> Option<&'static core_text::font::CTFont> {
 
 /// 从 SFNS.ttf 里挑命名实例（与电量数字取 `.SFNSRounded-Bold` 同一套办法）。
 fn sf_named_instance(instance: &str, size: f64) -> Option<core_text::font::CTFont> {
-    let url =
-        core_foundation::url::CFURL::from_path("/System/Library/Fonts/SFNS.ttf", false)?;
-    let descs: core_foundation::array::CFArray<
-        core_text::font_descriptor::CTFontDescriptor,
-    > = unsafe {
+    let url = core_foundation::url::CFURL::from_path("/System/Library/Fonts/SFNS.ttf", false)?;
+    let descs: core_foundation::array::CFArray<core_text::font_descriptor::CTFontDescriptor> = unsafe {
         let raw = core_text::font_manager::CTFontManagerCreateFontDescriptorsFromURL(
             url.as_concrete_TypeRef(),
         );
@@ -128,4 +126,3 @@ fn sf_named_instance(instance: &str, size: f64) -> Option<core_text::font::CTFon
     let desc = descs.iter().find(|d| d.font_name() == instance)?;
     Some(core_text::font::new_from_descriptor(&*desc, size))
 }
-

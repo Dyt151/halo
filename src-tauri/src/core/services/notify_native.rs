@@ -28,6 +28,8 @@ static FRAMEWORK: OnceLock<bool> = OnceLock::new();
 
 /// 投递一条通知；返回 `false` 表示原生路径不可用，调用方应回退。
 pub fn post(title: &str, message: &str) -> bool {
+    // 调用方多在后台线程（无 autorelease pool）：整条路径兜一个池子防泄漏。
+    let _pool = unsafe { objc2_foundation::NSAutoreleasePool::new() };
     let framework = framework_loaded();
     let bundled = has_bundle_identifier();
     if !framework || !bundled {
@@ -86,6 +88,7 @@ fn request_then_deliver(title: String, message: String) -> bool {
             return false;
         };
         let handler = RcBlock::new(move |granted: Bool, error: *mut AnyObject| {
+            let _pool = unsafe { objc2_foundation::NSAutoreleasePool::new() };
             let error = if error.is_null() {
                 None
             } else {

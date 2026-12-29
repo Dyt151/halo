@@ -65,7 +65,10 @@ pub fn apply_selection_bar(enabled: bool, target: &str) {
     {
         use std::ffi::CString;
         extern "C" {
-            fn halo_selection_bar_set_enabled(enabled: bool, target_utf8: *const std::os::raw::c_char);
+            fn halo_selection_bar_set_enabled(
+                enabled: bool,
+                target_utf8: *const std::os::raw::c_char,
+            );
         }
         let c_target = CString::new(target).unwrap_or_else(|_| CString::new("siri").unwrap());
         unsafe {
@@ -106,8 +109,12 @@ pub fn ask_ai_popup(title: &str, prompt: &str, x: f64, y: f64) {
                 y: f64,
             );
         }
-        let Ok(c_title) = CString::new(title) else { return };
-        let Ok(c_prompt) = CString::new(prompt) else { return };
+        let Ok(c_title) = CString::new(title) else {
+            return;
+        };
+        let Ok(c_prompt) = CString::new(prompt) else {
+            return;
+        };
         unsafe {
             halo_ai_popup_ask(c_title.as_ptr(), c_prompt.as_ptr(), x, y);
         }
@@ -127,7 +134,9 @@ pub fn translate_native(text: &str, x: f64, y: f64) {
         extern "C" {
             fn halo_apple_translate_show(text_utf8: *const c_char, x: f64, y: f64) -> bool;
         }
-        let Ok(c_text) = CString::new(text) else { return };
+        let Ok(c_text) = CString::new(text) else {
+            return;
+        };
         unsafe {
             let _ = halo_apple_translate_show(c_text.as_ptr(), x, y);
         }
@@ -147,7 +156,9 @@ pub fn translate_at_cursor(text: &str) {
         extern "C" {
             fn halo_apple_translate_at_cursor(text_utf8: *const c_char) -> bool;
         }
-        let Ok(c_text) = CString::new(text) else { return };
+        let Ok(c_text) = CString::new(text) else {
+            return;
+        };
         unsafe {
             let _ = halo_apple_translate_at_cursor(c_text.as_ptr());
         }
@@ -167,8 +178,12 @@ pub fn ask_ai_image(path: &str, prompt: &str) {
         extern "C" {
             fn halo_ai_send_image_path(path_utf8: *const c_char, prompt_utf8: *const c_char);
         }
-        let Ok(c_path) = CString::new(path) else { return };
-        let Ok(c_prompt) = CString::new(prompt) else { return };
+        let Ok(c_path) = CString::new(path) else {
+            return;
+        };
+        let Ok(c_prompt) = CString::new(prompt) else {
+            return;
+        };
         unsafe {
             halo_ai_send_image_path(c_path.as_ptr(), c_prompt.as_ptr());
         }
@@ -188,7 +203,9 @@ pub fn share_to_album(path: &str) {
         extern "C" {
             fn halo_share_to_album_file(path_utf8: *const c_char);
         }
-        let Ok(c_path) = CString::new(path) else { return };
+        let Ok(c_path) = CString::new(path) else {
+            return;
+        };
         unsafe {
             halo_share_to_album_file(c_path.as_ptr());
         }
@@ -208,7 +225,9 @@ pub fn airdrop_file(path: &str) {
         extern "C" {
             fn halo_airdrop_file(path_utf8: *const c_char);
         }
-        let Ok(c_path) = CString::new(path) else { return };
+        let Ok(c_path) = CString::new(path) else {
+            return;
+        };
         unsafe {
             halo_airdrop_file(c_path.as_ptr());
         }

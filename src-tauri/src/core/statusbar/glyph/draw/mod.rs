@@ -4,9 +4,7 @@ use super::*;
 
 use core_foundation::base::TCFType as _;
 use core_graphics::color_space::CGColorSpace;
-use core_graphics::context::{
-    CGBlendMode, CGContext, CGLineCap, CGLineJoin, CGPathDrawingMode,
-};
+use core_graphics::context::{CGBlendMode, CGContext, CGLineCap, CGLineJoin, CGPathDrawingMode};
 use core_graphics::geometry::{CGAffineTransform, CGPoint, CGRect, CGSize};
 use core_graphics::gradient::{CGGradient, CGGradientDrawingOptions};
 

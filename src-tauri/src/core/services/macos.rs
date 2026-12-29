@@ -24,8 +24,11 @@ pub(super) fn run_action(action: ServiceAction, selected: &[PathBuf], container:
         return;
     }
 
-    let directory = resolve_target_directory(selected)
-        .or_else(|| container.filter(|path| path.is_dir()).map(Path::to_path_buf));
+    let directory = resolve_target_directory(selected).or_else(|| {
+        container
+            .filter(|path| path.is_dir())
+            .map(Path::to_path_buf)
+    });
 
     let Some(directory) = directory else {
         tracing::warn!("动作「{}」：没有可用的目标目录", action.menu_title());
@@ -138,7 +141,12 @@ fn create_document(action: ServiceAction, directory: &Path) -> io::Result<PathBu
 /// 不需要 AppleScript「自动化」TCC 权限，后台唤醒也不会被静默拦截。
 /// 仅在 `open` 返回失败时回退到 AppleScript。
 fn open_directory_in_terminal(directory: &Path) {
-    match Command::new("open").arg("-a").arg("Terminal").arg(directory).status() {
+    match Command::new("open")
+        .arg("-a")
+        .arg("Terminal")
+        .arg(directory)
+        .status()
+    {
         Ok(status) if status.success() => {
             tracing::info!("已通过 open -a Terminal 进入 {}", directory.display());
             return;
@@ -165,7 +173,10 @@ fn open_directory_in_terminal(directory: &Path) {
     };
     match Command::new("osascript").arg("-e").arg(&script).status() {
         Ok(status) if status.success() => {
-            tracing::info!("已通过 AppleScript 在 Terminal 进入 {}", directory.display());
+            tracing::info!(
+                "已通过 AppleScript 在 Terminal 进入 {}",
+                directory.display()
+            );
         }
         Ok(status) => {
             tracing::warn!("osascript 退出码 {:?}", status.code());
@@ -183,10 +194,7 @@ mod tests {
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "halo-services-{}-{name}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("halo-services-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create scratch dir");
         dir
@@ -197,8 +205,14 @@ mod tests {
         let dir = scratch_dir("text");
         let txt = create_document(ServiceAction::NewTextFile, &dir).expect("create txt");
         let md = create_document(ServiceAction::NewMarkdownFile, &dir).expect("create md");
-        assert_eq!(txt.file_name().and_then(|name| name.to_str()), Some("未命名.txt"));
-        assert_eq!(md.file_name().and_then(|name| name.to_str()), Some("未命名.md"));
+        assert_eq!(
+            txt.file_name().and_then(|name| name.to_str()),
+            Some("未命名.txt")
+        );
+        assert_eq!(
+            md.file_name().and_then(|name| name.to_str()),
+            Some("未命名.md")
+        );
         assert_eq!(fs::metadata(&txt).expect("txt metadata").len(), 0);
         assert_eq!(fs::metadata(&md).expect("md metadata").len(), 0);
         let _ = fs::remove_dir_all(&dir);

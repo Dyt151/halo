@@ -65,7 +65,9 @@ pub fn build_query(q: &HistoryQuery) -> (String, Vec<Value>) {
             if !fts_terms.is_empty() {
                 let fts = fts_query(&fts_terms.join(" "));
                 if !fts.is_empty() {
-                    wheres.push("c.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?)".into());
+                    wheres.push(
+                        "c.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?)".into(),
+                    );
                     params.push(Value::Text(fts));
                 }
             }

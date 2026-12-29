@@ -151,7 +151,9 @@ impl PasteService {
 
     /// 触发粘贴快捷键（供快捷键「快速回贴」复用）。
     pub fn trigger_paste(&self) -> CommandResult<()> {
-        trigger_paste().map_err(|e| AppError::with_details(1003, "无法模拟粘贴，请检查辅助功能权限", e.to_string()))
+        trigger_paste().map_err(|e| {
+            AppError::with_details(1003, "无法模拟粘贴，请检查辅助功能权限", e.to_string())
+        })
     }
 
     /// 已写入剪贴板后的统一收尾：无辅助功能权限 / 注入失败时降级为仅复制。
@@ -239,7 +241,9 @@ fn trigger_paste() -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     let modifier = Key::Control;
 
-    enigo.key(modifier, Direction::Press).map_err(|e| e.to_string())?;
+    enigo
+        .key(modifier, Direction::Press)
+        .map_err(|e| e.to_string())?;
     let click = enigo.key(Key::Unicode('v'), Direction::Click);
     // 无论按下 v 成不成功，修饰键都必须松开：否则目标 App 会一直以为 ⌘ 被按住，
     // 后续所有快捷键全变成组合键（用户只能拔键盘才能恢复）。

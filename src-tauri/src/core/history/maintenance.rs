@@ -51,9 +51,7 @@ impl HistoryService {
         let mut fixed_dims = 0;
         let mut stmt =
             conn.prepare("SELECT id, content FROM clips WHERE content_type = 'image'")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (id, json) = row?;
             let Ok(ClipContent::Image {
@@ -186,7 +184,10 @@ impl HistoryService {
 
     /// 容量策略：超出上限时按「最旧优先」删除（优先删未置顶项）。
     /// 返回被删记录引用的图片文件路径（供调用方清理无主文件）。
-    pub(super) fn enforce_capacity(&self, conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    pub(super) fn enforce_capacity(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<Vec<String>> {
         let cfg = self.config.get();
         // 0 表示「没设过」而不是「一条不留」：手改配置、旧版本遗留或一次坏 patch
         // 留下 0，会让下一次入库把历史整个删空（用户在删完之后才知道）。
@@ -276,7 +277,9 @@ pub(super) fn all_image_paths(conn: &rusqlite::Connection) -> Vec<String> {
         return out;
     };
     while let Ok(Some(row)) = rows.next() {
-        let Ok(json) = row.get::<_, String>(0) else { continue };
+        let Ok(json) = row.get::<_, String>(0) else {
+            continue;
+        };
         let Ok(ClipContent::Image { path, .. }) = serde_json::from_str(&json) else {
             continue;
         };

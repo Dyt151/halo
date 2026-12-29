@@ -50,6 +50,13 @@ struct UndoStack {
     redo: Vec<UndoEntry>,
 }
 
+impl UndoStack {
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
 /// 单次查询返回的最大条数（防止调用方传入天文数字的 `limit`）。
 const MAX_QUERY_LIMIT: u32 = 2000;
 
